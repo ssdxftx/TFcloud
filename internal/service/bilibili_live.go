@@ -499,13 +499,8 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 		}
 		s.updateRoom(roomRowID, map[string]any{"status": status, "heartbeat_count": count,
 			"next_heartbeat_at": nil, "finished_at": database.Now()})
-		if liveCredentialCode != "" {
-			if remaining := len(medals) - idx - 1; remaining > 0 {
-				failedRooms += remaining
-				failures = append(failures, fmt.Sprintf("凭据失效，剩余 %d 个直播间未处理", remaining))
-			}
-			break
-		}
+		// 先结算当前房间，再处理凭据失效。否则最后一个房间凭据失效时，
+		// 计数会停留在 0，后续误判为 succeeded。
 		switch {
 		case count >= target:
 			completedRooms++
@@ -513,6 +508,13 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 			partialRooms++
 		default:
 			failedRooms++
+		}
+		if liveCredentialCode != "" {
+			if remaining := len(medals) - idx - 1; remaining > 0 {
+				failedRooms += remaining
+				failures = append(failures, fmt.Sprintf("凭据失效，剩余 %d 个直播间未处理", remaining))
+			}
+			break
 		}
 		if failedRooms >= maxFailures {
 			remaining := len(medals) - idx - 1

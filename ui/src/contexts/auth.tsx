@@ -8,7 +8,7 @@ interface AuthContextValue {
   loading: boolean;
   isAuthenticated: boolean;
   login: (username: string, password: string, challengeId?: string) => Promise<User>;
-  loginWithEmailCode: (email: string, emailCode: string) => Promise<User>;
+  loginWithEmailCode: (email: string, emailCode: string, challengeId?: string) => Promise<User>;
   registerAccount: (username: string, email: string, password: string, challengeId?: string, emailCode?: string) => Promise<User>;
   loginWithQqExchange: (exchangeCode: string) => Promise<QqExchangeResult>;
   completeQqRegistration: (onboardingToken: string, username: string, email: string, emailCode?: string) => Promise<User>;
@@ -57,11 +57,11 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     return result.user;
   }, []);
 
-  const loginWithEmailCode = useCallback(async (email: string, emailCode: string) => {
+  const loginWithEmailCode = useCallback(async (email: string, emailCode: string, challengeId?: string) => {
     const result = await apiRequest<LoginResult>({
       method: 'POST',
       url: '/auth/login/email',
-      data: { email, code: emailCode },
+      data: { email, code: emailCode, challenge_id: challengeId || '' },
     });
     setUser(result.user);
     return result.user;

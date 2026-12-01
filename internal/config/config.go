@@ -62,6 +62,12 @@ func Load() (*Config, error) {
 	if files := existingEnvFiles(candidates); len(files) > 0 {
 		_ = godotenv.Load(files...)
 	}
+	// .env 可能覆盖 TF_DATA_DIR，必须在加载后重新计算数据目录。
+	dataDir = env("TF_DATA_DIR", dataDir)
+	mailWorkerInterval := envInt("MAIL_WORKER_INTERVAL_SECONDS", 10)
+	if mailWorkerInterval < 1 {
+		mailWorkerInterval = 10
+	}
 	c := &Config{
 		AppEnv:                env("APP_ENV", "production"),
 		HTTPAddr:              env("HTTP_ADDR", ":8787"),
@@ -84,14 +90,14 @@ func Load() (*Config, error) {
 		TiebaRetryEnabled:     envBool("TIEBA_RETRY_WORKER_ENABLED", true),
 		SignSchedulerInterval: time.Duration(envInt("SIGN_SCHEDULER_INTERVAL_SECONDS", 30)) * time.Second,
 		MailWorkerEnabled:     envBool("MAIL_WORKER_ENABLED", true),
-		MailWorkerInterval:    time.Duration(envInt("MAIL_WORKER_INTERVAL_SECONDS", 10)) * time.Second,
+		MailWorkerInterval:    time.Duration(mailWorkerInterval) * time.Second,
 		BilibiliLiveEnabled:   envBool("BILIBILI_LIVE_WORKER_ENABLED", true),
 		BilibiliLiveWorkers:   envInt("BILIBILI_LIVE_WORKER_COUNT", 2),
 		MaintenanceEnabled:    envBool("MAINTENANCE_ENABLED", true),
 		RetentionDays:         envInt("TF_RETENTION_DAYS", 0),
 		AuditRetentionDays:    envInt("TF_AUDIT_RETENTION_DAYS", 365),
-		UpdateVersionURL:      env("UPDATE_VERSION_URL", "https://raw.githubusercontent.com/longfie/TFcloud/main/backend/VERSION"),
-		UpdatePageURL:         env("UPDATE_PAGE_URL", "https://github.com/longfie/TFcloud/releases"),
+		UpdateVersionURL:      env("UPDATE_VERSION_URL", "https://raw.githubusercontent.com/ssdxftx/TFcloud/main/VERSION"),
+		UpdatePageURL:         env("UPDATE_PAGE_URL", "https://github.com/ssdxftx/TFcloud/releases"),
 		UpdateGithubToken:     env("UPDATE_GITHUB_TOKEN", ""),
 		InstallToken:          firstEnv("TF_INSTALL_TOKEN", "INSTALL_TOKEN"),
 	}

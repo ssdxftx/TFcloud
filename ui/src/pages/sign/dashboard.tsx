@@ -48,9 +48,9 @@ export default function DashboardPage () {
 
   const stats = [
     { label: '平台账号', value: accounts.length, hint: expiredAccounts.length ? `${expiredAccounts.length} 个登录失效` : '未发现登录失效', icon: <LuCircleUserRound />, color: expiredAccounts.length ? 'text-danger bg-danger/10' : 'text-primary bg-primary/10' },
-    { label: '近期任务', value: tasks.length, hint: `${todayDone} 个已完成`, icon: <LuCircleCheckBig />, color: 'text-success bg-success/10' },
+    { label: '近期任务', value: tasks.length, hint: `最近 ${tasks.length} 条中 ${todayDone} 个已完成`, icon: <LuCircleCheckBig />, color: 'text-success bg-success/10' },
     { label: '可用平台', value: platforms.length, hint: `共 ${platforms.length} 个平台`, icon: <LuPlugZap />, color: 'text-secondary bg-secondary/10' },
-    { label: '待执行任务', value: tasks.filter((task) => ['pending', 'retrying', 'running'].includes(task.status)).length, hint: '队列实时状态', icon: <LuClock3 />, color: 'text-warning bg-warning/10' },
+    { label: '待执行任务', value: tasks.filter((task) => ['pending', 'retrying', 'running'].includes(task.status)).length, hint: '最近任务中的待执行数量', icon: <LuClock3 />, color: 'text-warning bg-warning/10' },
   ];
 
   return (

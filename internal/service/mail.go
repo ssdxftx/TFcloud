@@ -279,8 +279,15 @@ func (m *MailService) AllRecords(keyword, status, templateCode string, limit, of
 }
 
 func (m *MailService) DeleteRecord(id int64) error {
-	_, err := m.store.Write.Exec(`DELETE FROM TF_mail_records WHERE id = ?`, id)
-	return err
+	var taskID *int64
+	_ = m.store.Read.Get(&taskID, `SELECT task_id FROM TF_mail_records WHERE id = ?`, id)
+	if _, err := m.store.Write.Exec(`DELETE FROM TF_mail_records WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if taskID != nil {
+		m.refreshTaskStatsFor(*taskID)
+	}
+	return nil
 }
 
 func (m *MailService) Compose(input map[string]any, adminID int64) (map[string]any, error) {
@@ -616,7 +623,15 @@ func (m *MailService) ProcessPending(batch int) int {
 }
 
 func (m *MailService) refreshTaskStats() {
-	_, _ = m.store.Write.Exec(`UPDATE TF_mail_tasks SET
+	m.refreshTaskStatsWhere(`status IN ('pending','running','partial')`)
+}
+
+func (m *MailService) refreshTaskStatsFor(taskID int64) {
+	m.refreshTaskStatsWhere(`id = ?`, taskID)
+}
+
+func (m *MailService) refreshTaskStatsWhere(where string, args ...any) {
+	query := `UPDATE TF_mail_tasks SET
 		success_count = (SELECT COUNT(1) FROM TF_mail_records r WHERE r.task_id = TF_mail_tasks.id AND r.status='sent'),
 		failed_count  = (SELECT COUNT(1) FROM TF_mail_records r WHERE r.task_id = TF_mail_tasks.id AND r.status='failed'),
 		status = CASE
@@ -629,7 +644,8 @@ func (m *MailService) refreshTaskStats() {
 			WHEN (SELECT COUNT(1) FROM TF_mail_records r WHERE r.task_id = TF_mail_tasks.id AND r.status IN ('pending','sending')) > 0 THEN NULL
 			ELSE ? END,
 		updated_at = ?
-		WHERE status IN ('pending','running','partial')`, database.Now(), database.Now())
+		WHERE ` + where
+	_, _ = m.store.Write.Exec(query, append([]any{database.Now(), database.Now()}, args...)...)
 }
 
 func (m *MailService) Retry(taskNo string) (map[string]any, error) {

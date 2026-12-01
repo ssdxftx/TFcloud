@@ -46,16 +46,22 @@ func setETag(w http.ResponseWriter, data []byte) {
 // Handler 返回前端静态资源处理器：命中文件直接返回，未命中回退到 index.html（SPA）。
 //
 // 资源来源优先级：
-//  1. distDir 指定且目录里有 index.html —— 便于本地改前端后直接跑；
+//  1. distDir 显式指定且目录里有 index.html —— 便于本地改前端后直接跑；
 //  2. 编译期嵌入的 dist（-tags embedui，正式发布用）；
-//  3. 都没有时返回一段说明页，而不是空白 404。
+//  3. 未内嵌时再回退到工作目录里的构建产物，避免旧 dist 覆盖正式资源。
 func Handler(distDir string) http.Handler {
 	var root fs.FS
-	if dir := pickDistDir(distDir); dir != "" {
-		root = os.DirFS(dir)
-	} else if embedded != nil {
+	if distDir != "" && hasDistIndex(distDir) {
+		root = os.DirFS(distDir)
+	}
+	if root == nil && embedded != nil {
 		if sub, err := fs.Sub(embedded, "dist"); err == nil {
 			root = sub
+		}
+	}
+	if root == nil {
+		if dir := pickDistDir(); dir != "" {
+			root = os.DirFS(dir)
 		}
 	}
 	if root == nil {
@@ -64,18 +70,19 @@ func Handler(distDir string) http.Handler {
 	return &spaHandler{root: root}
 }
 
-// pickDistDir 返回第一个真正含有 index.html 的目录。
-func pickDistDir(distDir string) string {
-	candidates := []string{distDir, "internal/webui/dist", "dist", "/app/dist"}
-	for _, dir := range candidates {
-		if dir == "" {
-			continue
-		}
-		if info, err := os.Stat(filepath.Join(dir, "index.html")); err == nil && !info.IsDir() {
+// pickDistDir 返回第一个真正含有 index.html 的本地构建目录。
+func pickDistDir() string {
+	for _, dir := range []string{"internal/webui/dist", "dist", "/app/dist"} {
+		if hasDistIndex(dir) {
 			return dir
 		}
 	}
 	return ""
+}
+
+func hasDistIndex(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "index.html"))
+	return err == nil && !info.IsDir()
 }
 
 // placeholderHandler 在没有任何前端产物时给出可读提示。

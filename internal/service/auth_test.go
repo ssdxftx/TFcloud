@@ -163,6 +163,34 @@ func TestLoginLocksAccountAfterFailures(t *testing.T) {
 	}
 }
 
+func TestChallengeCanBeRequiredBeforeConsume(t *testing.T) {
+	auth, store := newTestAuth(t)
+	defer store.Close()
+
+	out, err := auth.IssueChallenge("login", "127.0.0.1", "shared-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := out["challenge_id"].(string)
+	time.Sleep(350 * time.Millisecond)
+	rec, ok := auth.challenge.snapshot(id)
+	if !ok {
+		t.Fatal("挑战记录不存在")
+	}
+	if _, err := auth.VerifyChallenge(id, rec.Answer, "127.0.0.1", "shared-agent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.RequireChallenge(id, "login", "shared-agent"); err != nil {
+		t.Fatalf("发送验证码前应允许复用已校验挑战: %v", err)
+	}
+	if _, ok := auth.challenge.snapshot(id); !ok {
+		t.Fatal("RequireChallenge 不应删除挑战")
+	}
+	if err := auth.ConsumeChallenge(id, "login", "127.0.0.1", "shared-agent"); err != nil {
+		t.Fatalf("最终提交时应能消费同一个挑战: %v", err)
+	}
+}
+
 func TestChallengeSharedAcrossAuthInstances(t *testing.T) {
 	auth, store := newTestAuth(t)
 	defer store.Close()
@@ -183,5 +211,40 @@ func TestChallengeSharedAcrossAuthInstances(t *testing.T) {
 	}
 	if err := other.ConsumeChallenge(id, "login", "127.0.0.1", "shared-agent"); err != nil {
 		t.Fatalf("另一个实例应能消费挑战: %v", err)
+	}
+}
+
+func TestRegisterRejectsEmailFormatUsername(t *testing.T) {
+	auth, store := newTestAuth(t)
+	defer store.Close()
+
+	_, err := auth.Register(RegisterInput{
+		Username: "foo@example.com",
+		Password: "password123",
+		Email:    "foo@example.com",
+	}, "127.0.0.1", "ua")
+	if err == nil {
+		t.Fatal("邮箱格式用户名应被拒绝")
+	}
+}
+
+func TestLoginSupportsLegacyEmailFormatUsername(t *testing.T) {
+	auth, store := newTestAuth(t)
+	defer store.Close()
+
+	hash, err := secure.HashPassword("password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := database.Now()
+	if _, err := store.Write.Exec(`INSERT INTO TF_users
+		(username, username_norm, password_hash, display_name, role, status, daily_sign_email, push_channel,
+		 password_migrated_at, created_at, updated_at)
+		VALUES(?,?,?,?, 'user', 'active', 0, 'none', ?,?,?)`,
+		"legacy@example.com", NormalizeIdentity("legacy@example.com"), hash, "", now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.Login("legacy@example.com", "password123", "127.0.0.1", "ua"); err != nil {
+		t.Fatalf("历史邮箱格式用户名应可登录: %v", err)
 	}
 }

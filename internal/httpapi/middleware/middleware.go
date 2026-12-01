@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -431,6 +432,23 @@ func (l *RateLimiter) Limit(scope string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !l.Allow(scope + "|" + ClientIP(r)) {
+				respond.Fail(w, r, respond.NewError("RATE_LIMITED", "操作过于频繁，请稍后再试", 429))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// LimitAccount 按登录用户 + IP 限流，需放在 AuthRequired 之后。
+func (l *RateLimiter) LimitAccount(scope string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := scope + "|" + ClientIP(r)
+			if principal := FromContext(r.Context()); principal != nil {
+				key = scope + "|user:" + strconv.FormatInt(principal.UserID, 10) + "|" + ClientIP(r)
+			}
+			if !l.Allow(key) {
 				respond.Fail(w, r, respond.NewError("RATE_LIMITED", "操作过于频繁，请稍后再试", 429))
 				return
 			}

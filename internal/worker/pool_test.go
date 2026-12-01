@@ -31,17 +31,33 @@ func TestCleanupRetentionRemovesOldFinishedData(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.Write.Exec(`INSERT INTO TF_plugin_accounts
-		(user_id,plugin_code,display_name,status,created_at,updated_at) VALUES(?, 'tieba','retention','active',?,?)`,
-		userID, now, now); err != nil {
+		(user_id,plugin_code,display_name,status,created_at,updated_at,deleted_at)
+		VALUES(?, 'tieba','retention-old','active',?,?,?)`,
+		userID, now, now, old); err != nil {
 		t.Fatal(err)
 	}
-	var accountID int64
-	if err := store.Read.Get(&accountID, `SELECT id FROM TF_plugin_accounts WHERE user_id=?`, userID); err != nil {
+	var oldAccountID int64
+	if err := store.Read.Get(&oldAccountID, `SELECT id FROM TF_plugin_accounts WHERE display_name='retention-old'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`INSERT INTO TF_plugin_accounts
+		(user_id,plugin_code,display_name,status,created_at,updated_at,deleted_at)
+		VALUES(?, 'tieba','retention-recent-task','active',?,?,?)`,
+		userID, now, now, old); err != nil {
+		t.Fatal(err)
+	}
+	var recentAccountID int64
+	if err := store.Read.Get(&recentAccountID, `SELECT id FROM TF_plugin_accounts WHERE display_name='retention-recent-task'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Write.Exec(`INSERT INTO TF_sign_tasks
 		(task_no,user_id,account_id,plugin_code,status,created_at,updated_at)
-		VALUES('old-task',?,?,'tieba','succeeded',?,?)`, userID, accountID, old, old); err != nil {
+		VALUES('old-task',?,?,'tieba','succeeded',?,?)`, userID, oldAccountID, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`INSERT INTO TF_sign_tasks
+		(task_no,user_id,account_id,plugin_code,status,created_at,updated_at)
+		VALUES('recent-task',?,?,'tieba','succeeded',?,?)`, userID, recentAccountID, now, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Write.Exec(`INSERT INTO TF_audit_logs(action,created_at) VALUES('old-audit',?)`, old); err != nil {
@@ -68,5 +84,26 @@ func TestCleanupRetentionRemovesOldFinishedData(t *testing.T) {
 		if count != 0 {
 			t.Fatalf("旧数据应被清理: %s -> %d", query, count)
 		}
+	}
+	var oldAccountCount int
+	if err := store.Read.Get(&oldAccountCount, `SELECT COUNT(1) FROM TF_plugin_accounts WHERE display_name='retention-old'`); err != nil {
+		t.Fatal(err)
+	}
+	if oldAccountCount != 0 {
+		t.Fatalf("无关联任务的软删除账号应被清理，实际 %d", oldAccountCount)
+	}
+	var recentTaskCount int
+	if err := store.Read.Get(&recentTaskCount, `SELECT COUNT(1) FROM TF_sign_tasks WHERE task_no='recent-task'`); err != nil {
+		t.Fatal(err)
+	}
+	if recentTaskCount != 1 {
+		t.Fatalf("保留期内任务不应被清理，实际 %d", recentTaskCount)
+	}
+	var recentAccountCount int
+	if err := store.Read.Get(&recentAccountCount, `SELECT COUNT(1) FROM TF_plugin_accounts WHERE display_name='retention-recent-task'`); err != nil {
+		t.Fatal(err)
+	}
+	if recentAccountCount != 1 {
+		t.Fatalf("仍有保留期任务的账号不应被删除，实际 %d", recentAccountCount)
 	}
 }

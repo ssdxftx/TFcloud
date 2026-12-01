@@ -93,3 +93,35 @@ func TestRateLimiterPersistsAcrossInstances(t *testing.T) {
 		t.Fatal("不同来源应独立计数")
 	}
 }
+
+func TestRateLimiterSeparatesAccountByUser(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "account-rate.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	limiter := NewRateLimiter(store, 1, time.Minute)
+	handler := limiter.LimitAccount("account")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	call := func(userID int64) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/me", nil)
+		req.RemoteAddr = "1.2.3.4:5678"
+		req = req.WithContext(WithPrincipal(req.Context(), &Principal{UserID: userID}))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := call(1); code != http.StatusNoContent {
+		t.Fatalf("同一用户第一次请求应通过，实际 %d", code)
+	}
+	if code := call(1); code != http.StatusTooManyRequests {
+		t.Fatalf("同一用户第二次请求应被限流，实际 %d", code)
+	}
+	if code := call(2); code != http.StatusNoContent {
+		t.Fatalf("不同用户应独立计数，实际 %d", code)
+	}
+}

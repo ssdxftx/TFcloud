@@ -153,6 +153,27 @@ func TestReenableAccountSchedulesNextRun(t *testing.T) {
 	}
 }
 
+func TestDisableAccountWithSettingsKeepsNextRunEmpty(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+
+	svc := &AccountService{store: store}
+	if _, err := svc.Update(userID, accountID, map[string]any{
+		"status":   "disabled",
+		"settings": map[string]any{"schedule_mode": "auto"},
+	}); err != nil {
+		t.Fatalf("停用账号失败: %v", err)
+	}
+	var nextRun *string
+	if err := store.Read.Get(&nextRun, `SELECT next_run_at FROM TF_plugin_accounts WHERE id=?`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if nextRun != nil && *nextRun != "" {
+		t.Fatalf("停用账号不应写入 next_run_at，实际 %q", *nextRun)
+	}
+}
+
 func TestCancelAppliesToRunningAndPendingTasks(t *testing.T) {
 	store := newTestStore(t)
 	userID := insertTestUser(t, store)

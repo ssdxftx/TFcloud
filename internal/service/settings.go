@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -31,6 +32,16 @@ type Field struct {
 type SettingsService struct {
 	store *database.Store
 	cfg   *config.Config
+	cache sync.Map
+}
+
+// settingsCacheTTL 让高频读取（维护模式、注册开关等）不必每个请求都查库。
+// 本实例更新设置时会立即失效；多实例部署最多延迟一个 TTL。
+const settingsCacheTTL = 5 * time.Second
+
+type settingsCacheEntry struct {
+	data    map[string]any
+	expires time.Time
 }
 
 func NewSettings(store *database.Store, cfg *config.Config) *SettingsService {
@@ -43,6 +54,17 @@ func (s *SettingsService) definitions(group string) ([]Field, bool) {
 }
 
 func (s *SettingsService) Group(group string) map[string]any {
+	if cached, ok := s.cache.Load(group); ok {
+		if entry, ok := cached.(settingsCacheEntry); ok && time.Now().Before(entry.expires) {
+			return cloneSettings(entry.data)
+		}
+	}
+	data := s.loadGroup(group)
+	s.cache.Store(group, settingsCacheEntry{data: data, expires: time.Now().Add(settingsCacheTTL)})
+	return cloneSettings(data)
+}
+
+func (s *SettingsService) loadGroup(group string) map[string]any {
 	defs, ok := s.definitions(group)
 	if !ok {
 		return map[string]any{}
@@ -81,6 +103,25 @@ func (s *SettingsService) Group(group string) map[string]any {
 		out[f.Name] = v
 	}
 	return out
+}
+
+func cloneSettings(source map[string]any) map[string]any {
+	out := make(map[string]any, len(source))
+	for key, value := range source {
+		out[key] = value
+	}
+	return out
+}
+
+func (s *SettingsService) invalidate(group string) {
+	s.cache.Delete(group)
+}
+
+func (s *SettingsService) InvalidateAll() {
+	s.cache.Range(func(key, _ any) bool {
+		s.cache.Delete(key)
+		return true
+	})
 }
 
 func (s *SettingsService) GroupWithSecrets(group string) (map[string]any, error) {
@@ -163,6 +204,7 @@ func (s *SettingsService) Update(group string, input map[string]any, userID int6
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.invalidate(group)
 	return s.Group(group), nil
 }
 

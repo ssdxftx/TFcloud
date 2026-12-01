@@ -29,12 +29,12 @@ const version = "2.0.0-go"
 
 func main() {
 	if len(os.Args) < 2 {
-		runServe()
+		exitOnError(runServe())
 		return
 	}
 	switch os.Args[1] {
 	case "serve", "start":
-		runServe()
+		exitOnError(runServe())
 	case "migrate":
 		runMigrate()
 	case "version", "-v", "--version":
@@ -49,6 +49,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "未知命令：%s\n\n", os.Args[1])
 		usage()
 		os.Exit(2)
+	}
+}
+
+func exitOnError(err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "运行失败：%v\n", err)
+		os.Exit(1)
 	}
 }
 
@@ -139,11 +146,10 @@ func bootstrap() (*app, error) {
 		install: install, platform: platform, admin: admin, live: live}, nil
 }
 
-func runServe() {
+func runServe() error {
 	a, err := bootstrap()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "启动失败：%v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("启动失败: %w", err)
 	}
 	defer a.store.Close()
 
@@ -177,16 +183,21 @@ func runServe() {
 		IdleTimeout:       90 * time.Second,
 	}
 
+	serveErr := make(chan error, 1)
 	go func() {
 		a.logger.Info("tfcloud started",
 			slog.String("addr", a.cfg.HTTPAddr),
 			slog.String("data", a.cfg.DataDir),
 			slog.Bool("installed", a.cfg.IsInstalled()),
 			slog.String("version", version))
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		err := httpServer.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			a.logger.Error("http server failed", slog.String("error", err.Error()))
+			serveErr <- err
 			cancel()
+			return
 		}
+		serveErr <- nil
 	}()
 
 	stop := make(chan os.Signal, 1)
@@ -203,6 +214,7 @@ func runServe() {
 	cancel()
 	pool.Wait()
 	_ = a.store.Checkpoint(context.Background())
+	return <-serveErr
 }
 
 func runMigrate() {

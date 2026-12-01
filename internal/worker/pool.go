@@ -67,7 +67,7 @@ func (p *Pool) Start(ctx context.Context) {
 		p.goLoop(ctx, "daily-summary", time.Minute, func() { p.mail.SendDailySummaries() })
 	}
 	if p.cfg.MaintenanceEnabled {
-		p.goWorker(ctx, "maintenance", time.Minute, func() { p.maintain() })
+		p.goLoop(ctx, "maintenance", time.Minute, func() { p.maintain() })
 	}
 }
 
@@ -135,10 +135,15 @@ func (p *Pool) maintain() {
 		database.Now(), database.Ts(time.Now().Add(-30*24*time.Hour))); err != nil {
 		p.logger.Warn("cleanup sessions failed", slog.String("error", err.Error()))
 	}
-	_, _ = p.store.Write.ExecContext(ctx, `DELETE FROM TF_email_verification_codes WHERE expires_at < ?`,
-		database.Ts(time.Now().Add(-24*time.Hour)))
-	_, _ = p.store.Write.ExecContext(ctx, `DELETE FROM TF_password_change_codes WHERE consumed_at IS NOT NULL AND consumed_at < ?`,
-		database.Ts(time.Now().Add(-7*24*time.Hour)))
+	if _, err := p.store.Write.ExecContext(ctx, `DELETE FROM TF_email_verification_codes WHERE expires_at < ?`,
+		database.Ts(time.Now().Add(-24*time.Hour))); err != nil {
+		p.logger.Warn("cleanup email codes failed", slog.String("error", err.Error()))
+	}
+	if _, err := p.store.Write.ExecContext(ctx, `DELETE FROM TF_password_change_codes
+		WHERE expires_at < ? OR (consumed_at IS NOT NULL AND consumed_at < ?)`,
+		database.Now(), database.Ts(time.Now().Add(-7*24*time.Hour))); err != nil {
+		p.logger.Warn("cleanup password codes failed", slog.String("error", err.Error()))
+	}
 	_, _ = p.store.Write.ExecContext(ctx, `DELETE FROM TF_platform_auth_flows WHERE expires_at < ?`,
 		database.Now())
 	_, _ = p.store.Write.ExecContext(ctx, `DELETE FROM TF_sign_record_payloads WHERE expires_at < ?`, database.Now())
@@ -171,12 +176,25 @@ func (p *Pool) cleanupRetention() {
 			p.logger.Warn("retention transaction failed", slog.String("error", err.Error()))
 		} else {
 			defer func() { _ = tx.Rollback() }()
-			_, _ = tx.Exec(`DELETE FROM TF_sign_tasks WHERE created_at < ? AND status IN ('succeeded','partial','failed','cancelled')`, cutoff)
-			_, _ = tx.Exec(`DELETE FROM TF_plugin_accounts WHERE deleted_at IS NOT NULL AND deleted_at < ?`, cutoff)
-			_, _ = tx.Exec(`DELETE FROM TF_mail_records WHERE created_at < ? AND status IN ('sent','failed')`, cutoff)
-			_, _ = tx.Exec(`DELETE FROM TF_mail_tasks WHERE created_at < ? AND NOT EXISTS
-				(SELECT 1 FROM TF_mail_records r WHERE r.task_id = TF_mail_tasks.id)`, cutoff)
-			_, _ = tx.Exec(`DELETE FROM TF_notification_events WHERE created_at < ?`, cutoff)
+			deletes := []struct {
+				table string
+				query string
+			}{
+				{"TF_sign_tasks", `DELETE FROM TF_sign_tasks WHERE created_at < ? AND status IN ('succeeded','partial','failed','cancelled')`},
+				{"TF_plugin_accounts", `DELETE FROM TF_plugin_accounts WHERE deleted_at IS NOT NULL AND deleted_at < ?
+					AND NOT EXISTS (SELECT 1 FROM TF_sign_tasks t WHERE t.account_id = TF_plugin_accounts.id)`},
+				{"TF_mail_records", `DELETE FROM TF_mail_records WHERE created_at < ? AND status IN ('sent','failed')`},
+				{"TF_mail_tasks", `DELETE FROM TF_mail_tasks WHERE created_at < ? AND NOT EXISTS
+					(SELECT 1 FROM TF_mail_records r WHERE r.task_id = TF_mail_tasks.id)`},
+				{"TF_notification_events", `DELETE FROM TF_notification_events WHERE created_at < ?`},
+			}
+			for _, d := range deletes {
+				if _, err := tx.Exec(d.query, cutoff); err != nil {
+					p.logger.Warn("retention delete failed",
+						slog.String("table", d.table), slog.String("error", err.Error()))
+					return
+				}
+			}
 			if err := tx.Commit(); err != nil {
 				p.logger.Warn("retention commit failed", slog.String("error", err.Error()))
 			}

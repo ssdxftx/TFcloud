@@ -88,9 +88,10 @@ export default function WebRegisterPage () {
 
   const sendEmailCode = async () => {
     if (!email.trim()) return toast.error('请先填写邮箱地址');
+    if (site.registration_challenge_enabled && !challengeId) return toast.error('发送验证码前请完成人机验证');
     setSendingCode(true);
     try {
-      const result = await apiRequest<{ resend_after: number }>({ method: 'POST', url: '/auth/register/email-code', data: { email: email.trim() } });
+      const result = await apiRequest<{ resend_after: number }>({ method: 'POST', url: '/auth/register/email-code', data: { email: email.trim(), challenge_id: challengeId || '' } });
       toast.success('验证码已发送，请查收邮箱');
       setResendIn(result.resend_after || 60);
     } catch (error) {

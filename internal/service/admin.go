@@ -110,6 +110,9 @@ func (s *AdminService) CreateUser(input map[string]any, adminID int64, requestID
 	if len([]rune(username)) < 2 || len([]rune(username)) > 64 {
 		return nil, respond.NewError("VALIDATION_FAILED", "用户名长度必须为2到64个字符", 422)
 	}
+	if validEmail(username) {
+		return nil, respond.NewError("VALIDATION_FAILED", "用户名不能使用邮箱格式", 422)
+	}
 	if len(password) < 8 || len(password) > 1024 {
 		return nil, respond.NewError("VALIDATION_FAILED", "密码长度必须为8到1024个字符", 422)
 	}

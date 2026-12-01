@@ -7,6 +7,8 @@ import { LuKeyRound, LuMail, LuShieldCheck } from 'react-icons/lu';
 import { useNavigate } from 'react-router-dom';
 
 import { apiRequest } from '@/api/client';
+import HumanVerification from '@/components/human_verification';
+import { useSite } from '@/contexts/site';
 import type { PasswordCodeResponse } from '@/types/sign';
 import { errorMessage } from '@/utils/sign';
 
@@ -16,6 +18,9 @@ export default function ForgotPasswordPage () {
   const [sending, setSending] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [cooldown, setCooldown] = useState(0);
+  const [challengeId, setChallengeId] = useState<string | null>(null);
+  const [challengeVersion, setChallengeVersion] = useState(0);
+  const site = useSite();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -26,11 +31,18 @@ export default function ForgotPasswordPage () {
 
   const sendCode = async () => {
     if (!form.email.trim()) return toast.error('请输入邮箱地址');
+    if (site.login_challenge_enabled && !challengeId) return toast.error('发送验证码前请完成人机验证');
     setSending(true);
     try {
-      const result = await apiRequest<PasswordCodeResponse>({ method: 'POST', url: '/auth/password/forgot', data: { email: form.email.trim() } });
+      const result = await apiRequest<PasswordCodeResponse>({
+        method: 'POST',
+        url: '/auth/password/forgot',
+        data: { email: form.email.trim(), challenge_id: challengeId || '' },
+      });
       setSent(true);
       setCooldown(result.resend_after);
+      setChallengeId(null);
+      setChallengeVersion((current) => current + 1);
       toast.success('如果该邮箱已绑定账号，验证码将发送至邮箱');
     } catch (error) {
       toast.error(errorMessage(error));
@@ -71,7 +83,8 @@ export default function ForgotPasswordPage () {
           <div className='flex gap-2 rounded-2xl bg-default-100 p-4 text-xs leading-5 text-default-500'><LuShieldCheck className='mt-0.5 shrink-0 text-success' />为了避免泄露账号信息，无论邮箱是否存在，发送结果都会显示相同提示。</div>
           <form className='flex flex-col gap-4' onSubmit={(event) => void reset(event)}>
             <Input label='绑定邮箱' type='email' autoComplete='email' startContent={<LuMail />} value={form.email} onValueChange={(value) => setForm((current) => ({ ...current, email: value }))} />
-            <Input label='邮箱验证码' inputMode='numeric' maxLength={6} value={form.verification_code} onValueChange={(value) => setForm((current) => ({ ...current, verification_code: value.replace(/\D/g, '').slice(0, 6) }))} endContent={<Button size='sm' variant='flat' isDisabled={cooldown > 0} isLoading={sending} onPress={() => void sendCode()}>{cooldown > 0 ? `${cooldown}s` : sent ? '重新发送' : '获取验证码'}</Button>} />
+            {site.login_challenge_enabled && <HumanVerification key={challengeVersion} disabled={sending} onVerified={setChallengeId} />}
+            <Input label='邮箱验证码' inputMode='numeric' maxLength={6} value={form.verification_code} onValueChange={(value) => setForm((current) => ({ ...current, verification_code: value.replace(/\D/g, '').slice(0, 6) }))} endContent={<Button size='sm' variant='flat' isDisabled={cooldown > 0 || (site.login_challenge_enabled && !challengeId)} isLoading={sending} onPress={() => void sendCode()}>{cooldown > 0 ? `${cooldown}s` : sent ? '重新发送' : '获取验证码'}</Button>} />
             <Input label='新密码' type='password' autoComplete='new-password' description='至少8个字符' value={form.new_password} onValueChange={(value) => setForm((current) => ({ ...current, new_password: value }))} />
             <Input label='确认新密码' type='password' autoComplete='new-password' value={form.confirm_password} onValueChange={(value) => setForm((current) => ({ ...current, confirm_password: value }))} />
             <Button color='primary' size='lg' type='submit' isLoading={resetting} isDisabled={form.verification_code.length !== 6 || form.new_password.length < 8}>重置密码</Button>

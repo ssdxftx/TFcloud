@@ -86,7 +86,12 @@ func (s *TaskService) Create(userID, accountID int64, action, triggerType, sched
 	if scheduleDate == "" {
 		scheduleDate = time.Now().Format("2006-01-02")
 	}
-	idempotency := secure.SHA256Hex(acc.PluginCode + ":" + strconv.FormatInt(accountID, 10) + ":" + action + ":" + scheduleDate)
+	// 定时任务沿用旧键，避免升级后当天生成重复任务；手动等触发方式单独区分。
+	idempotencySeed := acc.PluginCode + ":" + strconv.FormatInt(accountID, 10) + ":" + action
+	if triggerType != "" && triggerType != "schedule" {
+		idempotencySeed += ":" + triggerType
+	}
+	idempotency := secure.SHA256Hex(idempotencySeed + ":" + scheduleDate)
 	var existing model.SignTask
 	if err := s.store.Read.Get(&existing, `SELECT * FROM TF_sign_tasks WHERE idempotency_key = ?`, idempotency); err == nil {
 		out := s.present(&existing)

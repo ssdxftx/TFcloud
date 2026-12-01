@@ -144,6 +144,9 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 	if len([]rune(username)) < 2 || len([]rune(username)) > 64 {
 		return nil, respond.NewError("VALIDATION_FAILED", "管理员用户名长度必须为2到64个字符", 422)
 	}
+	if validEmail(username) {
+		return nil, respond.NewError("VALIDATION_FAILED", "管理员用户名不能使用邮箱格式", 422)
+	}
 	if len(in.Admin.Password) < 8 || len(in.Admin.Password) > 1024 {
 		return nil, respond.NewError("VALIDATION_FAILED", "管理员密码长度必须为8到1024个字符", 422)
 	}
@@ -242,6 +245,7 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, respond.Internal("初始化数据库失败")
 	}
+	s.settings.InvalidateAll()
 	s.cfg.ApplyInstall(appKey, fingerprintKey, sessionSecure, []string{origin})
 
 	marker := fmt.Sprintf(`{"installed_at":%q,"site_url":%q,"admin":%q,"version":1}`,
@@ -344,6 +348,32 @@ func dirWritable(dir string) bool {
 	return true
 }
 
+// encodeEnvValue 按 dotenv 规则编码，避免空格、#、引号或 $ 破坏 .env。
+// 简单值保持原样，便于人工阅读和兼容旧文件。
+func encodeEnvValue(value string) (string, error) {
+	if value == "" {
+		return `""`, nil
+	}
+	// godotenv 会把引号前的反斜杠当作转义，导致以反斜杠结尾的值无法正确闭合。
+	if strings.HasSuffix(value, `\`) {
+		return "", fmt.Errorf("环境变量值不能以反斜杠结尾")
+	}
+	if strings.TrimSpace(value) == value && !strings.ContainsAny(value, " \t\r\n\"'#$\\") {
+		return value, nil
+	}
+	if !strings.Contains(value, "'") {
+		return "'" + value + "'", nil
+	}
+	// godotenv 对“双引号包裹且以转义双引号结尾”的值有解析缺陷，直接拒绝。
+	if strings.HasSuffix(value, `"`) {
+		return "", fmt.Errorf("环境变量值无法安全写入 .env")
+	}
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `"`, `\"`)
+	value = strings.ReplaceAll(value, `$`, `\$`)
+	return `"` + value + `"`, nil
+}
+
 func writeEnv(path string, values map[string]string) error {
 	var b strings.Builder
 	b.WriteString("# 由安装向导生成，请勿泄露\n")
@@ -363,9 +393,13 @@ func writeEnv(path string, values map[string]string) error {
 		}
 	}
 	for _, k := range keys {
+		encoded, err := encodeEnvValue(values[k])
+		if err != nil {
+			return fmt.Errorf("环境变量 %s 编码失败: %w", k, err)
+		}
 		b.WriteString(k)
 		b.WriteString("=")
-		b.WriteString(values[k])
+		b.WriteString(encoded)
 		b.WriteString("\n")
 	}
 	tmp := path + ".tmp"

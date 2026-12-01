@@ -162,6 +162,18 @@ func (s *Server) consumeRegistrationChallenge(r *http.Request, payload map[strin
 	return s.Auth.ConsumeChallenge(id, "register", middleware.ClientIP(r), r.UserAgent())
 }
 
+func (s *Server) requireRegistrationChallenge(r *http.Request, payload map[string]any) error {
+	site := s.Settings.Group("site")
+	if !truthyValue(site["registration_challenge_enabled"]) {
+		return nil
+	}
+	id := strOf(payload["challenge_id"])
+	if id == "" {
+		return respond.NewError("HUMAN_VERIFICATION_REQUIRED", "请先完成人机验证", 422)
+	}
+	return s.Auth.RequireChallenge(id, "register", r.UserAgent())
+}
+
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	payload, err := body(r)
 	if err != nil {
@@ -203,7 +215,8 @@ func (s *Server) loginEmailCodeIssue(w http.ResponseWriter, r *http.Request) {
 			respond.Fail(w, r, respond.NewError("HUMAN_VERIFICATION_REQUIRED", "请先完成人机验证", 422))
 			return
 		}
-		if err := s.Auth.ConsumeChallenge(id, "login", middleware.ClientIP(r), r.UserAgent()); err != nil {
+		// 只校验不消费，允许同一个挑战继续用于提交邮箱验证码。
+		if err := s.Auth.RequireChallenge(id, "login", r.UserAgent()); err != nil {
 			respond.Fail(w, r, err)
 			return
 		}
@@ -222,6 +235,13 @@ func (s *Server) loginWithEmailCode(w http.ResponseWriter, r *http.Request) {
 		respond.Fail(w, r, err)
 		return
 	}
+	if truthyValue(s.Settings.Group("site")["login_challenge_enabled"]) {
+		if err := s.Auth.ConsumeChallenge(strOf(payload["challenge_id"]), "login",
+			middleware.ClientIP(r), r.UserAgent()); err != nil {
+			respond.Fail(w, r, err)
+			return
+		}
+	}
 	out, err := s.Auth.LoginWithEmailCode(strOf(payload["email"]), strOf(payload["code"]),
 		middleware.ClientIP(r), r.UserAgent())
 	if err != nil {
@@ -239,6 +259,10 @@ func (s *Server) registerEmailCodeIssue(w http.ResponseWriter, r *http.Request) 
 		respond.Fail(w, r, err)
 		return
 	}
+	if err := s.requireRegistrationChallenge(r, payload); err != nil {
+		respond.Fail(w, r, err)
+		return
+	}
 	out, err := s.Auth.IssueEmailCode(strOf(payload["email"]), middleware.ClientIP(r), "register")
 	if err != nil {
 		respond.Fail(w, r, err)
@@ -252,6 +276,13 @@ func (s *Server) forgotPassword(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respond.Fail(w, r, err)
 		return
+	}
+	if truthyValue(s.Settings.Group("site")["login_challenge_enabled"]) {
+		if err := s.Auth.ConsumeChallenge(strOf(payload["challenge_id"]), "login",
+			middleware.ClientIP(r), r.UserAgent()); err != nil {
+			respond.Fail(w, r, err)
+			return
+		}
 	}
 	out, err := s.Auth.IssuePasswordReset(strOf(payload["email"]))
 	if err != nil {

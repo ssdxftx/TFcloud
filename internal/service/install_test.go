@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/joho/godotenv"
+
 	"tfcloud/internal/config"
 )
 
@@ -37,6 +39,37 @@ func TestWriteEnvRejectsNewline(t *testing.T) {
 	err := writeEnv(path, map[string]string{"APP_KEY": "ok", "CORS_ALLOWED_ORIGINS": "https://a\nB=1"})
 	if err == nil || !strings.Contains(err.Error(), "非法字符") {
 		t.Fatalf("应拒绝换行注入，实际 %v", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatal("校验失败时不应写入文件")
+	}
+}
+
+func TestWriteEnvEscapesSpecialCharacters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	values := map[string]string{
+		"SITE_URL":   `https://example.com/a b#c?x=1&y="2"`,
+		"APP_SECRET": `it's pa$$word\with"quotes"#hash`,
+	}
+	if err := writeEnv(path, values); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := godotenv.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range values {
+		if got := parsed[key]; got != want {
+			t.Fatalf("%s 回读不一致: got %q want %q", key, got, want)
+		}
+	}
+}
+
+func TestWriteEnvRejectsTrailingBackslash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	err := writeEnv(path, map[string]string{"APP_SECRET": `path\`})
+	if err == nil || !strings.Contains(err.Error(), "反斜杠") {
+		t.Fatalf("应拒绝以反斜杠结尾的值，实际 %v", err)
 	}
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 		t.Fatal("校验失败时不应写入文件")

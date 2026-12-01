@@ -70,12 +70,18 @@ func (s *Server) Router(static http.Handler) http.Handler {
 			priv.Use(s.mw().AuthRequired)
 			priv.Post("/auth/logout", s.logout)
 			priv.Get("/me", s.me)
-			priv.Patch("/me", s.updateMe)
-			priv.Post("/me/email/code", s.changeEmailCode)
-			priv.Post("/me/password/code", s.passwordCode)
-			priv.Post("/me/password", s.changePassword)
-			priv.Post("/me/qq/start", s.qqBindStart)
-			priv.Post("/me/push/test", s.testPush)
+
+			// 敏感账号操作按用户 + IP 限流，避免已登录会话被用于暴力尝试密码。
+			accountLimiter := middleware.NewRateLimiter(s.Store, 10, time.Minute)
+			priv.Group(func(account chi.Router) {
+				account.Use(accountLimiter.LimitAccount("account"))
+				account.Patch("/me", s.updateMe)
+				account.Post("/me/email/code", s.changeEmailCode)
+				account.Post("/me/password/code", s.passwordCode)
+				account.Post("/me/password", s.changePassword)
+				account.Post("/me/qq/start", s.qqBindStart)
+				account.Post("/me/push/test", s.testPush)
+			})
 
 			priv.Get("/platforms", s.platforms)
 			priv.Get("/platforms/{platformCode}", s.platformDetail)

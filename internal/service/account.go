@@ -274,6 +274,14 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 		credentials = value
 	}
 
+	finalStatus := acc.Status
+	if status != nil {
+		finalStatus = *status
+	} else if credentials != nil && acc.Status == "credential_expired" {
+		finalStatus = "active"
+	}
+	scheduleEnabled := finalStatus == "active" || finalStatus == "pending_verification"
+
 	tx, err := s.store.Write.Beginx()
 	if err != nil {
 		return nil, err
@@ -297,9 +305,12 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 		}
 	}
 	if settingsJSON != nil {
-		next := nextSchedule(normalizeLegacySettings(settingsMap, acc.NextRunAt), seed)
+		var next any
+		if scheduleEnabled {
+			next = nullableString(nextSchedule(normalizeLegacySettings(settingsMap, acc.NextRunAt), seed))
+		}
 		if _, err := tx.Exec(`UPDATE TF_plugin_accounts SET settings_json=?, next_run_at=?, updated_at=? WHERE id=?`,
-			*settingsJSON, nullableString(next), now, accountID); err != nil {
+			*settingsJSON, next, now, accountID); err != nil {
 			return nil, err
 		}
 	}
@@ -313,16 +324,19 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 			effectiveSettings = settingsMap
 		}
 		normalized := normalizeLegacySettings(effectiveSettings, acc.NextRunAt)
-		nextRunCandidate := nullableString(nextSchedule(normalized, seed))
+		var nextRunCandidate any
+		if scheduleEnabled {
+			nextRunCandidate = nullableString(nextSchedule(normalized, seed))
+		}
 		if _, err := tx.Exec(`UPDATE TF_plugin_accounts SET
 			status=CASE WHEN ? THEN status WHEN status='credential_expired' THEN 'active' ELSE status END,
 			last_verified_at=?, last_error_code=NULL,
 			last_error_message=NULL, display_name=CASE WHEN display_name='' THEN ? ELSE display_name END,
 			external_user_id=?, profile_json=?,
-			next_run_at=CASE WHEN next_run_at IS NULL OR next_run_at <= ? THEN ? ELSE next_run_at END,
+			next_run_at=CASE WHEN ? AND (next_run_at IS NULL OR next_run_at <= ?) THEN ? ELSE next_run_at END,
 			updated_at=? WHERE id=?`,
 			status != nil, now, truncate(profile.DisplayName, 191), nullableString(profile.ExternalID), profileJSON,
-			now, nextRunCandidate, now, accountID); err != nil {
+			scheduleEnabled, now, nextRunCandidate, now, accountID); err != nil {
 			return nil, err
 		}
 	}

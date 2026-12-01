@@ -170,6 +170,9 @@ func (s *AuthService) Register(in RegisterInput, ip, ua string) (map[string]any,
 	if n := utf8.RuneCountInString(username); n < 2 || n > 64 {
 		return nil, respond.NewError("VALIDATION_FAILED", "用户名长度必须为2到64个字符", 422)
 	}
+	if validEmail(username) {
+		return nil, respond.NewError("VALIDATION_FAILED", "用户名不能使用邮箱格式", 422)
+	}
 	if len(password) < 8 || len(password) > 1024 {
 		return nil, respond.NewError("VALIDATION_FAILED", "密码长度必须为8到1024个字符", 422)
 	}
@@ -187,11 +190,11 @@ func (s *AuthService) Register(in RegisterInput, ip, ua string) (map[string]any,
 	var exists int
 	_ = s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE username_norm = ?`, usernameNorm)
 	if exists > 0 {
-		return nil, respond.NewError("USER_FIELD_DUPLICATE", "用户名已存在", 409)
+		return nil, respond.NewError("USER_FIELD_DUPLICATE", "用户名或邮箱已被使用", 409)
 	}
 	_ = s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE email_norm = ?`, emailNorm)
 	if exists > 0 {
-		return nil, respond.NewError("USER_FIELD_DUPLICATE", "邮箱已被使用", 409)
+		return nil, respond.NewError("USER_FIELD_DUPLICATE", "用户名或邮箱已被使用", 409)
 	}
 
 	if truthy(site["registration_email_verification"]) {
@@ -230,11 +233,16 @@ func (s *AuthService) Login(account, password, ip, ua string) (map[string]any, e
 		return nil, respond.NewError("AUTH_ACCOUNT_LOCKED", "登录尝试过多，请 15 分钟后再试", 429)
 	}
 	var user model.User
+	norm := NormalizeIdentity(account)
 	var err error
 	if validEmail(account) {
-		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE email_norm = ?`, NormalizeIdentity(account))
+		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE email_norm = ?`, norm)
+		if err != nil {
+			// 兼容历史上以邮箱格式注册的用户名；新注册已禁止该格式。
+			err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE username_norm = ?`, norm)
+		}
 	} else {
-		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE username_norm = ?`, NormalizeIdentity(account))
+		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE username_norm = ?`, norm)
 	}
 	if err != nil || user.Status != "active" || !s.verifyPassword(password, user.PasswordHash) {
 		s.recordLoginFailure(loginKey)
@@ -623,7 +631,11 @@ func (s *AuthService) IssueEmailCode(email, ip, purpose string) (map[string]any,
 		var exists int
 		_ = s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE email_norm = ?`, norm)
 		if exists > 0 {
-			return nil, respond.NewError("USER_FIELD_DUPLICATE", "该邮箱已注册过账号，可直接登录或找回密码", 409)
+			// 不暴露邮箱是否已注册，也不重复发送验证码。
+			return map[string]any{
+				"expires_in":   int(codeTTL.Seconds()),
+				"resend_after": int(codeResend.Seconds()),
+			}, nil
 		}
 	}
 
@@ -858,6 +870,13 @@ func (s *AuthService) ChangePassword(userID int64, code, newPassword string) err
 }
 
 func (s *AuthService) IssuePasswordReset(email string) (map[string]any, error) {
+	// 无论邮箱是否存在，响应时间都至少保持 200ms，降低账号枚举信号。
+	deadline := time.Now().Add(200 * time.Millisecond)
+	defer func() {
+		if wait := time.Until(deadline); wait > 0 {
+			time.Sleep(wait)
+		}
+	}()
 	email = strings.ToLower(strings.TrimSpace(email))
 	if !validEmail(email) || len(email) > 191 {
 		return map[string]any{"email_masked": maskEmail(email), "expires_in": int(codeTTL.Seconds()), "resend_after": int(codeResend.Seconds())},
@@ -874,7 +893,6 @@ func (s *AuthService) IssuePasswordReset(email string) (map[string]any, error) {
 	var user model.User
 	if err := s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE email_norm = ? AND status = 'active'`,
 		NormalizeIdentity(email)); err != nil {
-		time.Sleep(200 * time.Millisecond)
 		return response, nil
 	}
 	var latest *string
@@ -1121,6 +1139,18 @@ func (c *challengeStore) failAttempt(id string) {
 	_ = tx.Commit()
 }
 
+// verified 校验挑战已完成验证但保留记录，供同一流程的后续步骤继续使用。
+func (c *challengeStore) verified(id, purpose, agentHash string, now time.Time) bool {
+	rec, ok := c.snapshot(id)
+	if !ok || rec.Purpose != purpose || rec.AgentHash != agentHash {
+		return false
+	}
+	if rec.VerifiedAt.IsZero() || now.Sub(rec.VerifiedAt) > verifiedTTL || now.After(rec.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
 func (c *challengeStore) consume(id, purpose, agentHash string, now time.Time) bool {
 	cutoff := database.Ts(now.Add(-verifiedTTL))
 	res, err := c.store.Write.Exec(`DELETE FROM TF_challenges
@@ -1140,7 +1170,7 @@ func (c *challengeStore) remove(id string) {
 
 const (
 	challengeTTL   = 300 * time.Second
-	verifiedTTL    = 120 * time.Second
+	verifiedTTL    = challengeTTL
 	minChallengeMs = 300
 )
 
@@ -1175,7 +1205,7 @@ func (s *AuthService) IssueChallenge(purpose, ip, agent string) (map[string]any,
 	}, nil
 }
 
-// 说明：挑战绑定「ID + UA」，验证码答案只保存在服务端内存中。
+// 说明：挑战绑定「ID + UA」，验证码答案仅短期保存在数据库中。
 // 反代/CDN 后面出口 IP 会随连接变化，因此不强制绑定 IP；IP 仍会记录供风控排查。
 func (s *AuthService) VerifyChallenge(id, answer, ip, agent string) (map[string]any, error) {
 	rec, ok := s.challenge.snapshot(id)
@@ -1208,6 +1238,15 @@ func (s *AuthService) VerifyChallenge(id, answer, ip, agent string) (map[string]
 func (s *AuthService) ConsumeChallenge(id, purpose, ip, agent string) error {
 	// 校验与删除在同一个锁内完成，避免一个挑战被并发消费两次。
 	if !s.challenge.consume(id, purpose, secure.SHA256Hex(agent), time.Now()) {
+		return respond.NewError("HUMAN_VERIFICATION_REQUIRED", "请先完成人机验证", 422)
+	}
+	return nil
+}
+
+// RequireChallenge 只校验挑战已完成，不删除记录。用于需要同一挑战贯穿
+// “发送验证码 -> 提交操作”两个步骤的流程。
+func (s *AuthService) RequireChallenge(id, purpose, agent string) error {
+	if id == "" || !s.challenge.verified(id, purpose, secure.SHA256Hex(agent), time.Now()) {
 		return respond.NewError("HUMAN_VERIFICATION_REQUIRED", "请先完成人机验证", 422)
 	}
 	return nil

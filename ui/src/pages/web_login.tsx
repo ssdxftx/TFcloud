@@ -123,7 +123,7 @@ export default function WebLoginPage () {
       toast.error(loginMode === 'password' ? '请输入用户名/邮箱和密码' : '请输入邮箱和验证码');
       return;
     }
-    if (loginMode === 'password' && site.login_challenge_enabled && !challengeId) {
+    if (site.login_challenge_enabled && !challengeId) {
       toast.error('请先完成人机验证');
       return;
     }
@@ -132,7 +132,7 @@ export default function WebLoginPage () {
       if (loginMode === 'password') {
         await login(username.trim(), password, challengeId || undefined);
       } else {
-        await loginWithEmailCode(username.trim(), emailCode.trim());
+        await loginWithEmailCode(username.trim(), emailCode.trim(), challengeId || undefined);
       }
       toast.success('登录成功');
       navigate('/TFYT', { replace: true });
@@ -164,8 +164,6 @@ export default function WebLoginPage () {
       });
       setEmailCodeSent(true);
       setCooldown(result.resend_after || 60);
-      setChallengeId(null);
-      setChallengeVersion((current) => current + 1);
       toast.success('如果邮箱已绑定账号，验证码将发送至邮箱');
     } catch (error) {
       toast.error(errorMessage(error));
@@ -265,7 +263,7 @@ export default function WebLoginPage () {
                     className='mx-10 mt-5 py-7 text-lg'
                     color='primary'
                     isLoading={submitting}
-                    isDisabled={loginMode === 'password' && site.login_challenge_enabled && !challengeId}
+                    isDisabled={site.login_challenge_enabled && !challengeId}
                     radius='full'
                     size='lg'
                     type='submit'

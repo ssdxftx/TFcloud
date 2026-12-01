@@ -97,7 +97,7 @@ export default function TaskDetailPage ({ admin = false }: { admin?: boolean }) 
         <Button variant='light' startContent={<LuArrowLeft />} onPress={() => navigate(backPath)}>返回任务列表</Button>
         <div className='flex gap-1.5'>
           {canRetry && <Button size='sm' color='warning' variant='light' startContent={<LuRefreshCw className='text-sm' />} isLoading={busy} onPress={() => void operate('retry')}>{admin ? (task.plugin_code === 'tieba' ? '重新获取贴吧并执行' : '完整重跑') : '重试'}</Button>}
-          {['pending', 'retrying'].includes(task.status) && <Button size='sm' color='danger' variant='light' startContent={<LuSquare className='text-sm' />} isLoading={busy} onPress={() => void operate('cancel')}>取消</Button>}
+          {['pending', 'retrying', 'running'].includes(task.status) && <Button size='sm' color='danger' variant='light' startContent={<LuSquare className='text-sm' />} isLoading={busy} onPress={() => void operate('cancel')}>取消</Button>}
         </div>
       </div>
       <Card className='border border-default-200/60 shadow-sm'>
