@@ -12,5 +12,7 @@ Copyright (C) 龙辉（longfie）<https://www.yunsign.net/>
 - 天翼云盘（cloud189-sdk, wes-lin）
 - 哔咔漫画（picacomic-api, LGPL-3.0）
 - 赛马娘、Yamibo、V2EX 签到逻辑参考 jckling/Daily-Bonus（MIT）
+- 移动云盘签到与设备指纹协议参考 3238614968/caiyun（MIT），
+  见 internal/caiyun/README.md 与 internal/caiyun/testdata/official_codec_vectors.json
 
 按 AGPL-3.0 第 13 条，通过网络使用本程序的用户有权获取对应源码。

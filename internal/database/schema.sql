@@ -431,5 +431,6 @@ INSERT INTO TF_plugins (plugin_code, name, version, status, installed_at, update
   ('picacomic','哔咔漫画','0.1.0','enabled',datetime('now','localtime'),datetime('now','localtime')),
   ('uma','赛马娘','0.1.0','enabled',datetime('now','localtime'),datetime('now','localtime')),
   ('yamibo','Yamibo（百合会 / 300）','0.1.0','enabled',datetime('now','localtime'),datetime('now','localtime')),
-  ('v2ex','V2EX','0.1.0','enabled',datetime('now','localtime'),datetime('now','localtime'))
+  ('v2ex','V2EX','0.1.0','enabled',datetime('now','localtime'),datetime('now','localtime')),
+  ('caiyun','移动云盘','0.2.0','enabled',datetime('now','localtime'),datetime('now','localtime'))
 ON CONFLICT(plugin_code) DO UPDATE SET name=excluded.name, version=excluded.version, updated_at=excluded.updated_at;

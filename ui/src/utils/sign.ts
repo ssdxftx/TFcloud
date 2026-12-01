@@ -9,6 +9,7 @@ export const pluginNames: Record<string, string> = {
   uma: '赛马娘',
   yamibo: 'Yamibo（百合会 / 300）',
   v2ex: 'V2EX',
+  caiyun: '移动云盘',
 };
 
 export const actionNames: Record<string, string> = {

@@ -28,6 +28,7 @@ var platformConnections = map[string][]string{
 	"uma":       {"cookie"},
 	"yamibo":    {"cookie"},
 	"v2ex":      {"cookie"},
+	"caiyun":    {"cookie"},
 }
 
 var platformFieldLabels = map[string]string{
@@ -50,11 +51,14 @@ var platformFieldLabels = map[string]string{
 	"uma:cookie":                  "完整 Cookie（site、joy_jct、DedeUserID、SESSDATA）",
 	"yamibo:cookie":               "论坛 Cookie（需已通过 WAF 验证）",
 	"v2ex:cookie":                 "完整 Cookie（PB3_SESSION、A2 等）",
+	"caiyun:authorization":        "移动云盘 Authorization（Basic base64）",
+	"caiyun:jwt_token":            "JWT（可选，留空自动换取）",
+	"caiyun:device_id":            "设备 ID（可选，留空自动注册）",
 }
 
 func (s *PlatformService) List() []map[string]any {
 	out := []map[string]any{}
-	for _, code := range []string{"tieba", "bilibili", "netease", "iqiyi", "sport", "cloud189", "picacomic", "uma", "yamibo", "v2ex"} {
+	for _, code := range []string{"tieba", "bilibili", "netease", "iqiyi", "sport", "cloud189", "picacomic", "uma", "yamibo", "v2ex", "caiyun"} {
 		plugin, err := s.registry.Get(code)
 		if err != nil {
 			continue
@@ -67,7 +71,7 @@ func (s *PlatformService) List() []map[string]any {
 // ListDetailed 返回带凭据字段的完整目录，供前端一次拉齐。
 func (s *PlatformService) ListDetailed() []map[string]any {
 	out := []map[string]any{}
-	for _, code := range []string{"tieba", "bilibili", "netease", "iqiyi", "sport", "cloud189", "picacomic", "uma", "yamibo", "v2ex"} {
+	for _, code := range []string{"tieba", "bilibili", "netease", "iqiyi", "sport", "cloud189", "picacomic", "uma", "yamibo", "v2ex", "caiyun"} {
 		plugin, err := s.registry.Get(code)
 		if err != nil {
 			continue

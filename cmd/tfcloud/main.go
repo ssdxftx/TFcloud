@@ -121,6 +121,7 @@ func bootstrap() (*app, error) {
 		plugins.NewUma(httpClient),
 		plugins.NewYamibo(httpClient),
 		plugins.NewV2EX(httpClient),
+		plugins.NewCaiyun(httpClient),
 	)
 	settings := service.NewSettings(store, cfg)
 	mail := service.NewMail(store, cfg, settings, log)

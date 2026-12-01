@@ -515,11 +515,68 @@ data/
 | 赛马娘 | Cookie 导入 | 合并的完整 Cookie（含 `site`、`joy_jct`、`DedeUserID`、`SESSDATA`） | 登录 uma.komoejoy.com → F12 → Application → Cookies 复制同名项 |
 | Yamibo（百合会 / 300） | Cookie 导入 | 论坛完整 Cookie（需包含通过 WAF 后的 `nox_jst_v1` 等） | 浏览器登录 bbs.yamibo.com 并通过验证 → F12 → Cookies 复制；服务端遇到 WAF 会明确报 `YAMIBO_WAF_BLOCKED`，此时需要浏览器侧完成打卡 |
 | V2EX | Cookie 导入 | `PB3_SESSION`、`A2`（`V2EX_LANG`、`V2EX_TAB` 可选） | 登录 v2ex.com → F12 → Application → Cookies |
+| 移动云盘（139 云盘） | Cookie 导入 | `authorization`（必填，`Basic base64(platform:phone:token)`）；`jwt_token`、`device_id` 留空则自动获取 | 抓 App/H5 的 `Authorization` 请求头原样粘贴，其余登录态由服务端换取 |
 
 **关于凭据安全**：所有凭据用 XChaCha20-Poly1305 加密后入库，AAD 绑定「插件 + 账号 ID + 类型」，
 页面不再回显；接口只返回「是否已配置」。数据库被拖走但没拿到 `APP_KEY`，凭据依然是密文。
 
 **添加完成后**：在账号卡片上「立即执行」跑一次，去 **签到任务** 看逐条明细，确认没问题再交给定时计划。
+
+### 移动云盘：签到链路与风控配套
+
+移动云盘没有公开 API，签到要按 App/H5 的私有协议走完整条链：
+
+```
+authorization ──querySpecToken──> 一次性 SSO 票据 ──tyrzLogin──> m 域 JWT
+        │                                                          │
+        └── 数美设备指纹注册 ──> deviceId + smid（写 cookie）────────┘
+                                                                   ↓
+                          访问埋点预热 ──> infoV3 读状态 ──> startSignIn 签到 ──> infoV3 复核
+                                                                   │
+                                          ┌────────────────────────┴─────────────────────────┐
+                                          ↓                                                  ↓
+                      receiveV3 逐条领云朵 ──> infoV3 逐条复核            taskListV3 ──> click ──> 回读 ──> receiveTask
+```
+
+**凭据**：只填 `authorization`（`Basic base64(platform:phone:token)`）即可。
+服务端会自己出票换 JWT；旧 authorization 过期时，会尝试走 APP 的 `refreshToken`
+通道换一份新的并自动回写（加密入库，页面不回显）。
+
+**签到页的三段能力**：签到（`startSignIn`）、领云朵（`receiveV3`）、任务表（`taskListV3`）。
+签到只把云朵记进「待领列表」，不领取余额不会涨，所以签到成功后会自动接着领取。
+这两段失败都只降级为提示，**不会把已经成功的签到改成失败**。
+
+**已移植的风控配套**（签到必需）：
+
+| 组件 | 作用 |
+|---|---|
+| `internal/caiyun/codec.go` | 复刻官方 SDK 的 `encode=5/compress=2` 编码链：字段改名 → DES → gzip → base64 → AES-CBC → hex，与上游 `fp.min.js` 逐字节对齐 |
+| `internal/caiyun/device.go` | 调用数美 `deviceprofile/v4` 注册 deviceId，生成 `smid`，播种 `.thumbcache_*` 与 `smidV2` cookie |
+| `internal/caiyun/auth.go` | 出票 + H5 签名头（`x-request-id`/`x-timestamp`/`x-nonce`/`x-signature`）+ `tyrzLogin` + APP 刷新 |
+| `internal/caiyun/client.go` | 一套自洽的机型身份（UA / `x-yun-client-info` / `deviceId` 同源）、带票 Referer、IPv4 优先拨号、熔断 |
+| `internal/caiyun/signin.go` | `infoV3` / `startSignIn` / 访问埋点预热；`startSignIn` 是变更类 GET，**禁止自动重试** |
+| `internal/caiyun/receive.go` | `receiveV3` 逐条领取：每条都回读 `infoV3`，记录消失 + 余额变化一致才算到账；带 `isDeviceId:true` 与 `newsignin_index_receive_type` 埋点 |
+| `internal/caiyun/tasks.go` | `taskListV3` / `click` / `receiveTask`：按 `stepTypeSet` 白名单只推进纯协议任务，需要上传/AI/邮箱回调的任务整条跳过 |
+
+**未移植的部分**：滑块题解（`core/slider`）、抢购调度与月配额锁、
+`dev.coc.10086.cn` 的 Chrome TLS 指纹与 CoC3 WASM 抽奖（都属于抢兑，与签到无关）；
+补签/复活（`receiveRevivalReward`、`multiple`）、通知开关与云朵数（`reportAppNoticeStatus`、
+`currEmailStatus`、`getCloudNum`）、任务扩展翻倍（`taskExpansion`）尚未移植——
+补签入口的可用性已经解析进账号资料（`backup_available`），但目前不会自动补签。
+
+**可选账号设置**（`settings` 里填，可省略）：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `caiyun_warmup` | `true` | 是否访问入口页并补访问埋点（含领取前的 `newsignin_index_receive_type`）；关掉后签到与领取照跑 |
+| `caiyun_delay_ms` | `1000` | 读状态与签到之间的间隔，0–5000ms |
+| `caiyun_claim` | `true` | 签到后是否自动领取待领云朵（逐条回读确认） |
+| `caiyun_tasks` | `true` | 是否顺带处理云朵中心任务表（只做纯协议能完成的那部分） |
+
+**错误码**：`PLUGIN_CREDENTIAL_EXPIRED` 表示 authorization 失效需要重取；
+`CAIYUN_CHANNEL_UNAVAILABLE` 表示出票通道暂时不可用（等一会重试即可，不需要重取凭据）；
+`CAIYUN_RISK_CONTROL` 表示上游要求人机校验，按提示先在手机 App 里完成一次签到再重试；
+设备指纹注册失败不会中断签到，但结果里会标注「设备指纹注册降级」。
 
 ---
 
@@ -792,6 +849,9 @@ DELETE FROM TF_sign_tasks WHERE created_at < date('now','-90 day');
 | `UMA_API_ERROR` / `UMA_SIGN_FAILED` | 赛马娘接口异常或签到失败，检查 Cookie 后重试 |
 | `YAMIBO_WAF_BLOCKED` | Yamibo 触发 WAF，先在浏览器通过验证后重新导入 Cookie |
 | `V2EX_RESPONSE_INVALID` / `V2EX_SIGN_FAILED` | V2EX 页面结构变化或签到失败，检查 Cookie 后重试 |
+| `CAIYUN_RISK_CONTROL` | 移动云盘要求人机校验：先在手机 App 内完成一次签到/验证，再手动重试 |
+| `CAIYUN_CHANNEL_UNAVAILABLE` | 移动云盘出票通道暂不可用，稍后重试即可（不需要重取凭据） |
+| `CAIYUN_UPSTREAM_REJECTED` | 移动云盘业务侧拒绝，`message` 里带上游 code，多为基础活动变更 |
 | `TASK_NOT_RETRYABLE` / `TASK_RETRY_EXHAUSTED` | 状态不允许重试 / 重试次数用完 |
 | `TASK_RUN_CREATE_FAILED` / `TASK_LOCK_LOST` | 创建执行记录失败 / 任务锁失效，结果未写回 |
 | `PLUGIN_ACCOUNT_DISABLED` | 账号被停用，启用后再执行 |
@@ -859,7 +919,9 @@ func (p *Xxx) Execute(ctx context.Context, c *sign.Context) (*sign.Result, error
 2. 在 `cmd/tfcloud/main.go` 的 `sign.NewRegistry(...)` 里注册；
 3. 在 `internal/service/platform.go` 的 `platformConnections` / `platformFieldLabels` 补平台入口与字段名；
 4. 在 `internal/database/schema.sql` 的 `TF_plugins` 预置数据里加一行；
-5. 需要刷新令牌的，额外实现 `sign.RefreshAware`（执行后自动回写白名单字段）。
+5. 需要刷新令牌的，额外实现 `sign.RefreshingValidator`（校验阶段回写凭据），
+   并在 `internal/service/account.go` 的 `MergeRuntimeCredentials` 白名单里加上要回写的键
+   —— 参考 `internal/plugins/caiyun.go` 与 `internal/caiyun/`（带完整风控与单测的示例）。
 
 ### 本地开发
 
