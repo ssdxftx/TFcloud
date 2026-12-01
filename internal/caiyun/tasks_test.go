@@ -18,11 +18,16 @@ import (
 type taskServer struct {
 	mu      sync.Mutex
 	tables  map[string]string
+	groups  map[string]string
 	clicks  []string
 	rewards []string
+	// devicePosts 记录 doTaskPost 的调用次数（上游每轮一次）。
+	devicePosts int
 	// onClick 在登记一步之后调用，用来模拟服务端推进一步。
 	onClick func(server *taskServer, market string, id int)
-	t       *testing.T
+	// onReward 在领取任务奖励之后调用，用来模拟服务端清掉领奖位。
+	onReward func(server *taskServer, market string, id int)
+	t        *testing.T
 }
 
 func (s *taskServer) setTable(market, body string) {
@@ -32,6 +37,16 @@ func (s *taskServer) setTable(market, body string) {
 		s.tables = map[string]string{}
 	}
 	s.tables[market] = body
+}
+
+// setGroup 设置旧版分组表的返回（beiyong1/cloudEmail/…）。
+func (s *taskServer) setGroup(group, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups == nil {
+		s.groups = map[string]string{}
+	}
+	s.groups[group] = body
 }
 
 func (s *taskServer) start(t *testing.T) *Client {
@@ -46,6 +61,29 @@ func (s *taskServer) start(t *testing.T) *Client {
 			_, _ = w.Write([]byte("<html></html>"))
 		case strings.HasSuffix(r.URL.Path, "/visitlog/journaling"):
 			_, _ = w.Write([]byte(`{"code":0}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/doTaskPost"):
+			s.mu.Lock()
+			s.devicePosts++
+			s.mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"success":true}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/task/taskListV2"):
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			group, _ := body["group"].(string)
+			if body["marketname"] != signInMarketMain {
+				t.Errorf("V2 任务表 marketname 不对: %v", body["marketname"])
+			}
+			if body["clientVersion"] != marketClientVer {
+				t.Errorf("V2 任务表 clientVersion 不对: %v", body["clientVersion"])
+			}
+			s.mu.Lock()
+			reply, ok := s.groups[group]
+			s.mu.Unlock()
+			if !ok {
+				reply = `{"code":0,"success":true,"result":{"` + group + `":[]}}`
+			}
+			_, _ = w.Write([]byte(reply))
 		case strings.HasSuffix(r.URL.Path, "/signin/task/taskListV3"):
 			raw, _ := io.ReadAll(r.Body)
 			var body map[string]any
@@ -82,9 +120,17 @@ func (s *taskServer) start(t *testing.T) *Client {
 			}
 			_, _ = w.Write([]byte(`{"code":0,"success":true}`))
 		case strings.HasSuffix(r.URL.Path, "/signin/page/receiveTask"):
+			market := r.Header.Get("Activityid")
+			raw := r.URL.Query().Get("taskId")
+			var number int
+			_, _ = fmt.Sscan(raw, &number)
 			s.mu.Lock()
-			s.rewards = append(s.rewards, r.Header.Get("Activityid")+"/"+r.URL.Query().Get("taskId"))
+			s.rewards = append(s.rewards, market+"/"+raw)
+			hook := s.onReward
 			s.mu.Unlock()
+			if hook != nil {
+				hook(s, market, number)
+			}
 			_, _ = w.Write([]byte(`{"code":0,"success":true}`))
 		default:
 			t.Errorf("未预期请求: %s", r.URL.Path)
@@ -334,6 +380,209 @@ func TestClaimTaskRewardsUsesReceiveTask(t *testing.T) {
 		}
 	}
 	if run.Claimed != len(want) {
+		t.Fatalf("领取计数不对: %+v", run)
+	}
+}
+
+// groupTable 构造旧版分组表的响应体。
+func groupTable(group string, tasks ...string) string {
+	return `{"code":0,"success":true,"result":{"` + group + `":[` + strings.Join(tasks, ",") + `]}}`
+}
+
+func TestTaskClickKeysDedicated(t *testing.T) {
+	cases := []struct {
+		name string
+		task SignInTask
+		want []string
+	}{
+		{
+			name: "105 绑定公众号只发 wechatbinding",
+			task: SignInTask{ID: 105, StepTypeSet: []string{"wechatbinding"}},
+			want: []string{"wechatbinding"},
+		},
+		{
+			name: "含 wechatbinding 步骤的任务先点 task 再发专用键",
+			task: SignInTask{ID: 106, StepTypeSet: []string{"click", "wechatbinding"}},
+			want: []string{"task", "wechatbinding"},
+		},
+		{
+			name: "478 首格发 randomCloudTask",
+			task: SignInTask{ID: 478, CurrStep: 0, StepTypeSet: []string{"click"}},
+			want: []string{"randomCloudTask"},
+		},
+		{
+			name: "478 后续回到通用 task",
+			task: SignInTask{ID: 478, CurrStep: 1, StepTypeSet: []string{"click"}},
+			want: []string{"task"},
+		},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			got := item.task.ClickKeys()
+			if strings.Join(got, ",") != strings.Join(item.want, ",") {
+				t.Fatalf("点击键不对: 得到 %v，期望 %v", got, item.want)
+			}
+		})
+	}
+}
+
+func TestTaskTableSkipsBuiltinTask(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, taskTable(
+		`{"id":1021,"name":"邮件通知奖励","currstep":0,"stepTypeSet":["click"]}`,
+	))
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("任务表执行失败: %v", err)
+	}
+	if len(srv.clicks) != 0 {
+		t.Fatalf("1021 由独立模块推进，不能发通用点击: %v", srv.clicks)
+	}
+	if run.Skipped != 1 {
+		t.Fatalf("内置跳过应计入跳过数: %+v", run)
+	}
+}
+
+func TestBuiltinSkipStillClaimsReward(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, taskTable(
+		`{"id":1021,"name":"邮件通知奖励","state":"FINISH","button":{"b":{"canReceive":true}},"stepTypeSet":["click"]}`,
+	))
+	// 领取后服务端会把领奖位清掉，第二轮领奖就不会重复领。
+	srv.onReward = func(server *taskServer, market string, id int) {
+		if id != 1021 {
+			return
+		}
+		server.setTable(signInMarketMain, taskTable(
+			`{"id":1021,"name":"邮件通知奖励","state":"FINISH","button":{"b":{"canReceive":false}},"stepTypeSet":["click"]}`,
+		))
+	}
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Claim: true, Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("任务表执行失败: %v", err)
+	}
+	if len(srv.rewards) != 1 || srv.rewards[0] != signInMarketMain+"/1021" {
+		t.Fatalf("1021 的领奖位仍应领取: %v", srv.rewards)
+	}
+	if run.Claimed != 1 || len(srv.clicks) != 0 {
+		t.Fatalf("只领不点: claimed=%d clicks=%v", run.Claimed, srv.clicks)
+	}
+}
+
+func TestTaskTableMergesTemporaryGroup(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, taskTable(
+		// V3 认为 900 还没做，临时组已经置为完成：以临时组为准。
+		`{"id":900,"name":"临时活动","currstep":0,"stepTypeSet":["click"]}`,
+	))
+	srv.setGroup(taskTemporaryGroup, groupTable(taskTemporaryGroup,
+		`{"id":900,"name":"临时活动","currstep":1,"state":"FINISH","stepTypeSet":["click"]}`,
+		`{"id":901,"name":"临时组新任务","currstep":0,"stepTypeSet":["click"]}`,
+	))
+	srv.onClick = func(server *taskServer, market string, id int) {
+		if id != 901 {
+			return
+		}
+		server.setGroup(taskTemporaryGroup, groupTable(taskTemporaryGroup,
+			`{"id":900,"name":"临时活动","currstep":1,"state":"FINISH","stepTypeSet":["click"]}`,
+			`{"id":901,"name":"临时组新任务","currstep":1,"state":"FINISH","stepTypeSet":["click"]}`,
+		))
+	}
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("任务表执行失败: %v", err)
+	}
+	if len(srv.clicks) != 1 || srv.clicks[0] != signInMarketMain+"/task/901" {
+		t.Fatalf("只应推进临时组里未完成的任务: %v", srv.clicks)
+	}
+	if len(run.Done) != 1 || !strings.Contains(run.Done[0], "901") {
+		t.Fatalf("临时组任务应被确认完成: %+v", run)
+	}
+}
+
+func TestTaskTableFallsBackToV2Groups(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, `{"code":1001,"msg":"系统繁忙"}`)
+	srv.setGroup("cloudEmail", groupTable("cloudEmail",
+		`{"id":710,"name":"邮箱任务","currstep":0,"stepTypeSet":["click"]}`,
+	))
+	srv.onClick = func(server *taskServer, market string, id int) {
+		if id != 710 {
+			return
+		}
+		server.setGroup("cloudEmail", groupTable("cloudEmail",
+			`{"id":710,"name":"邮箱任务","currstep":1,"state":"FINISH","stepTypeSet":["click"]}`,
+		))
+	}
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("V3 失败应回退 V2 而不是整轮失败: %v", err)
+	}
+	if len(srv.clicks) != 1 || srv.clicks[0] != signInMarketMain+"/task/710" {
+		t.Fatalf("回退后应推进 V2 分组里的任务: %v", srv.clicks)
+	}
+	if len(run.Done) != 1 || !strings.Contains(run.Done[0], "710") {
+		t.Fatalf("V2 任务应被确认完成: %+v", run)
+	}
+}
+
+func TestTaskTableRegistersDevice(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, taskTable(
+		`{"id":500,"name":"每日浏览","currstep":2,"process":100,"state":"FINISH","stepTypeSet":["click"]}`,
+	))
+	client := srv.start(t)
+
+	if _, err := client.RunTaskTable(context.Background(), TaskOptions{Act: true, Delay: time.Millisecond}); err != nil {
+		t.Fatalf("任务表执行失败: %v", err)
+	}
+	if srv.devicePosts != 1 {
+		t.Fatalf("每轮应先注册一次任务中心设备，实际 %d 次", srv.devicePosts)
+	}
+}
+
+func TestTaskTableClaimsAgainAfterAdvancing(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, taskTable(
+		// 第一轮领奖时 status=0：不可领。
+		`{"id":700,"name":"旧版任务","status":0,"currstep":0,"stepTypeSet":["click"]}`,
+	))
+	srv.onClick = func(server *taskServer, market string, id int) {
+		if id != 700 {
+			return
+		}
+		server.setTable(signInMarketMain, taskTable(
+			`{"id":700,"name":"旧版任务","status":1,"currstep":1,"stepTypeSet":["click"]}`,
+		))
+	}
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Claim: true, Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("任务表执行失败: %v", err)
+	}
+	if len(srv.rewards) != 1 || srv.rewards[0] != signInMarketMain+"/700" {
+		t.Fatalf("本轮刚完成的任务应在第二次领奖时被领取: %v", srv.rewards)
+	}
+	if run.Claimed != 1 {
 		t.Fatalf("领取计数不对: %+v", run)
 	}
 }

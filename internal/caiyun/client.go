@@ -494,6 +494,7 @@ func (c *Client) baseHeaders(target string, extra map[string]string) map[string]
 type requestOptions struct {
 	withoutRetries        bool
 	withoutDefaultHeaders bool
+	withoutRedirects      bool
 	timeout               time.Duration
 }
 
@@ -503,6 +504,12 @@ type RequestOption func(*requestOptions)
 // WithoutRetries 用于「变更类 GET」：超时可能已经生效，重放会重复签到。
 func WithoutRetries() RequestOption {
 	return func(o *requestOptions) { o.withoutRetries = true }
+}
+
+// WithoutRedirects 让 3xx 原样返回给调用方，不跟随。
+// 出票这类独立协议要求请求只落在配置的那个地址上（上游同样如此）。
+func WithoutRedirects() RequestOption {
+	return func(o *requestOptions) { o.withoutRedirects = true }
 }
 
 // WithoutDefaultHeaders 用于独立协议（例如数美设备指纹），不继承云盘凭据头。
@@ -535,6 +542,13 @@ func (c *Client) Do(ctx context.Context, method, target string, headers map[stri
 	if opts.timeout > 0 {
 		local := *c.hc
 		local.Timeout = opts.timeout
+		client = &local
+	}
+	if opts.withoutRedirects {
+		local := *client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 		client = &local
 	}
 

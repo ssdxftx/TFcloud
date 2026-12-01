@@ -625,6 +625,9 @@ type caiyunFullFlow struct {
 	claims      int
 	clicks      int
 	tasks       []string
+	// taskReward>0 时，任务完成会往待领列表里放一格云朵，用来验证「任务后二次回收」。
+	taskReward    int
+	rewardGranted bool
 }
 
 func (f *caiyunFullFlow) infoBody() string {
@@ -678,6 +681,11 @@ func caiyunFlowPlugin(t *testing.T, flow *caiyunFullFlow) *Caiyun {
 			flow.total += 10
 			flow.mu.Unlock()
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"signInPoints":10}}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/doTaskPost"):
+			_, _ = w.Write([]byte(`{"code":0,"success":true}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/task/taskListV2"):
+			// 临时活动组固定为空：这条用例只关心 V3 主表。
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"beiyong1":[]}}`))
 		case strings.HasSuffix(r.URL.Path, "/signin/page/receiveV3"):
 			raw, _ := io.ReadAll(r.Body)
 			var body map[string]any
@@ -716,6 +724,10 @@ func caiyunFlowPlugin(t *testing.T, flow *caiyunFullFlow) *Caiyun {
 			flow.clicks++
 			if flow.taskMarket != "" {
 				flow.taskDone = true
+				if flow.taskReward > 0 && !flow.rewardGranted {
+					flow.pending = append(flow.pending, map[string]any{"recordId": int64(222), "cloudNum": flow.taskReward, "cloudType": 0})
+					flow.rewardGranted = true
+				}
 			}
 			flow.mu.Unlock()
 			_, _ = w.Write([]byte(`{"code":0,"success":true}`))
@@ -838,5 +850,40 @@ func TestCaiyunPostStepsRespectSettings(t *testing.T) {
 	}
 	if flow.claims != 0 || flow.clicks != 0 {
 		t.Fatalf("关掉入账环节后不应发起领云朵/任务请求: claims=%d clicks=%d", flow.claims, flow.clicks)
+	}
+}
+
+func TestCaiyunReclaimsTaskCloudAfterTasks(t *testing.T) {
+	flow := &caiyunFullFlow{
+		total:      100,
+		taskMarket: "sign_in_3",
+		taskReward: 8,
+		tasks:      []string{`{"id":409,"name":"从固定入口访问云朵中心","currstep":0,"process":0,"stepTypeSet":["click","finish"]}`},
+	}
+	plugin := caiyunFlowPlugin(t, flow)
+
+	result, err := plugin.Execute(context.Background(), &sign.Context{
+		Action:      "daily_sign",
+		Credentials: caiyunCreds(t, nil),
+		Settings:    map[string]any{"caiyun_delay_ms": 0},
+	})
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	// 签到后第一次领云朵时列表为空（0 次 receiveV3）；任务完成产生 8 云朵，
+	// 任务表之后必须再领一次，当天才入账。
+	if flow.claims != 1 {
+		t.Fatalf("任务产生的云朵应被回收一次，实际 receiveV3 %d 次", flow.claims)
+	}
+	record := result.Records[0]
+	if got, _ := record.Rewards["cloud_claimed"].(int); got != 8 {
+		t.Fatalf("回收数量应写回记录: %v", record.Rewards["cloud_claimed"])
+	}
+	// 100 + 签到 10 + 任务 8。
+	if got, _ := record.Rewards["cloud_total"].(int); got != 118 {
+		t.Fatalf("回收后余额应为 118，实际 %v", record.Rewards["cloud_total"])
+	}
+	if !strings.Contains(record.Message, "领取 8 云朵") {
+		t.Fatalf("消息应包含任务云朵回收结果: %s", record.Message)
 	}
 }

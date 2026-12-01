@@ -523,7 +523,9 @@ func (s *caiyunSession) postSignSteps(ctx context.Context, c *sign.Context, reco
 	notes := make([]string, 0, 4)
 	metrics := map[string]any{}
 
-	if claim {
+	// claimOnce 领一次云朵，并把回读到的余额写回记录。
+	// 第二轮通常没有待领记录，此时不覆盖已有数字、也不追加提示。
+	claimOnce := func() {
 		outcome, err := s.client.ClaimCloud(stepCtx)
 		switch {
 		case err != nil:
@@ -536,8 +538,12 @@ func (s *caiyunSession) postSignSteps(ctx context.Context, c *sign.Context, reco
 			// 无论有没有到账，都用领取接口回读到的余额覆盖签到时的快照。
 			record.Rewards["cloud_total"] = outcome.Total
 			record.Rewards["to_receive"] = outcome.ToReceive
-			record.Rewards["cloud_claimed"] = outcome.Received
-			metrics["claim_count"] = outcome.Claimed
+			if outcome.Received > 0 {
+				record.Rewards["cloud_claimed"] = outcome.Received
+			}
+			if outcome.Claimed > 0 {
+				metrics["claim_count"] = outcome.Claimed
+			}
 			if outcome.AppRequired {
 				metrics["claim_app_required"] = true
 			}
@@ -550,7 +556,13 @@ func (s *caiyunSession) postSignSteps(ctx context.Context, c *sign.Context, reco
 		}
 	}
 
+	// 先领签到本身产生的云朵（上游第一次 receiveCompletedTaskRewards）。
+	if claim {
+		claimOnce()
+	}
+
 	if tasks {
+		// 任务奖励（receiveTask）属于任务表本身；云朵领取由 caiyun_claim 单独控制。
 		run, err := s.client.RunTaskTable(stepCtx, caiyun.TaskOptions{Claim: true, Act: true})
 		switch {
 		case err != nil:
@@ -575,6 +587,10 @@ func (s *caiyunSession) postSignSteps(ctx context.Context, c *sign.Context, reco
 			if note := run.Summary(); note != "" {
 				notes = append(notes, note)
 			}
+		}
+		// 任务表刚点完成的任务会把云朵放进待领列表，再收一次才当天入账。
+		if claim {
+			claimOnce()
 		}
 	}
 

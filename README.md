@@ -535,28 +535,30 @@ authorization ──querySpecToken──> 一次性 SSO 票据 ──tyrzLogin�
                                                                    │
                                           ┌────────────────────────┴─────────────────────────┐
                                           ↓                                                  ↓
-                      receiveV3 逐条领云朵 ──> infoV3 逐条复核            taskListV3 ──> click ──> 回读 ──> receiveTask
+                      receiveV3 逐条领云朵 ──> infoV3 逐条复核            doTaskPost ──> taskListV3(+V2 beiyong1) ──> click ──> 回读 ──> receiveTask
+                                          └────────────── 任务表跑完再领一次云朵（当天入账）──────────────┘
 ```
 
 **凭据**：只填 `authorization`（`Basic base64(platform:phone:token)`）即可。
 服务端会自己出票换 JWT；旧 authorization 过期时，会尝试走 APP 的 `refreshToken`
 通道换一份新的并自动回写（加密入库，页面不回显）。
 
-**签到页的三段能力**：签到（`startSignIn`）、领云朵（`receiveV3`）、任务表（`taskListV3`）。
-签到只把云朵记进「待领列表」，不领取余额不会涨，所以签到成功后会自动接着领取。
+**签到页的三段能力**：签到（`startSignIn`）、领云朵（`receiveV3`）、任务表（`taskListV3` + `taskListV2`）。
+签到只把云朵记进「待领列表」，不领取余额不会涨，所以签到成功后会自动接着领取；
+任务表跑完还会再领一次，把当天任务产生的云朵一起入账。
 这两段失败都只降级为提示，**不会把已经成功的签到改成失败**。
 
 **已移植的风控配套**（签到必需）：
 
 | 组件 | 作用 |
 |---|---|
-| `internal/caiyun/codec.go` | 复刻官方 SDK 的 `encode=5/compress=2` 编码链：字段改名 → DES → gzip → base64 → AES-CBC → hex，与上游 `fp.min.js` 逐字节对齐 |
+| `internal/caiyun/codec.go` | 复刻官方 SDK 的 `encode=5/compress=2` 编码链：字段改名 → DES → gzip → base64 → AES-CBC → hex；DES/AES/摘要/字段映射用官方向量校验。整链 `data` 的键序是 Go 的字典序（官方是 JS 插入序），故不与 `fp.min.js` 逐字节相同——服务端解析 JSON 后重算 `tn`，不依赖键序 |
 | `internal/caiyun/device.go` | 调用数美 `deviceprofile/v4` 注册 deviceId，生成 `smid`，播种 `.thumbcache_*` 与 `smidV2` cookie |
 | `internal/caiyun/auth.go` | 出票 + H5 签名头（`x-request-id`/`x-timestamp`/`x-nonce`/`x-signature`）+ `tyrzLogin` + APP 刷新 |
 | `internal/caiyun/client.go` | 一套自洽的机型身份（UA / `x-yun-client-info` / `deviceId` 同源）、带票 Referer、IPv4 优先拨号、熔断 |
 | `internal/caiyun/signin.go` | `infoV3` / `startSignIn` / 访问埋点预热；`startSignIn` 是变更类 GET，**禁止自动重试** |
 | `internal/caiyun/receive.go` | `receiveV3` 逐条领取：每条都回读 `infoV3`，记录消失 + 余额变化一致才算到账；带 `isDeviceId:true` 与 `newsignin_index_receive_type` 埋点 |
-| `internal/caiyun/tasks.go` | `taskListV3` / `click` / `receiveTask`：按 `stepTypeSet` 白名单只推进纯协议任务，需要上传/AI/邮箱回调的任务整条跳过 |
+| `internal/caiyun/tasks.go` | `doTaskPost` 注册 → `taskListV3`（两渠道）+ `taskListV2`（`beiyong1` 临时组，V3 不可用时回退五组）→ `click` → 回读 → `receiveTask`；按 `stepTypeSet` 白名单只推进纯协议任务，`105`/`478` 用专用键，`1021` 内置跳过 |
 
 **未移植的部分**：滑块题解（`core/slider`）、抢购调度与月配额锁、
 `dev.coc.10086.cn` 的 Chrome TLS 指纹与 CoC3 WASM 抽奖（都属于抢兑，与签到无关）；

@@ -249,7 +249,7 @@ func (c *Client) QuerySpecToken(ctx context.Context, authorization, phone, sourc
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		resp, err := c.Do(ctx, "POST", c.ep.SpecToken, headers, body, WithoutRetries(), WithTimeout(20*time.Second))
+		resp, err := c.Do(ctx, "POST", c.ep.SpecToken, headers, body, WithoutRetries(), WithoutRedirects(), WithTimeout(20*time.Second))
 		if err != nil {
 			lastErr = err
 		} else if resp.Status >= 300 && resp.Status < 400 {

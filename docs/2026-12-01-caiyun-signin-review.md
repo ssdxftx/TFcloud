@@ -95,7 +95,7 @@
 |---|---|---|---|
 | 端点/组织 | `https://slw.h5cmpassport.com:9090/deviceprofile/v4`，`organization=FXlyfmWg2AzwbrxDKSv5`，`appId=default`，`encode=5,compress=2`（[device_profile.go:24-27](../../caiyun/backend/internal/core/shumei/device_profile.go#L24-L27)） | [device.go:34](../internal/caiyun/device.go#L34) 及常量 | 一致 |
 | 请求体 | `{appId, organization, ep, data, os:"web", encode:5, compress:2}`，`ep = RSA_PKCS1v15(uid)`，`data` 为 SDK 编码串（[device_profile.go:104-140](../../caiyun/backend/internal/core/shumei/device_profile.go#L104-L140)） | [device.go:250-281](../internal/caiyun/device.go#L250-L281) | 一致 |
-| 编码链 | 字段改名 → DES(UTF-16 码元) → gzip(OS=3) → base64 → AES-CBC 零填充 → hex + 校验位（[sdk_codec.go](../../caiyun/backend/internal/core/shumei/sdk_codec.go)） | [codec.go](../internal/caiyun/codec.go) | 一致，且有官方 SDK 向量逐字节比对 |
+| 编码链 | 字段改名 → DES(UTF-16 码元) → gzip(OS=3) → base64 → AES-CBC 零填充 → hex + 校验位（[sdk_codec.go](../../caiyun/backend/internal/core/shumei/sdk_codec.go)） | [codec.go](../internal/caiyun/codec.go) | 一致；DES/AES/摘要/字段映射有官方 SDK 向量逐函数校验。整链 `data` 因 Go map 字典序 vs JS 插入序**不**与官方逐字节相同（上游 Go 实现亦然），见 §10.2 |
 | `smid` | `yyyyMMddHHmmss + md5(uid) + "00" + md5("smsk_web_"+base)[:14] + "0"`（[device_profile.go:271-275](../../caiyun/backend/internal/core/shumei/device_profile.go#L271-L275)） | [device.go:300-305](../internal/caiyun/device.go#L300-L305) | 一致 |
 | `deviceId` 前缀 | 无条件在服务端返回的原始 ID 前加 `B`（[device_profile.go:190-192](../../caiyun/backend/internal/core/shumei/device_profile.go#L190-L192)） | [device.go:242-243](../internal/caiyun/device.go#L242-L243)、`NormalizeDeviceID` | 一致 |
 | 机型表 | 10 款自洽 Android 机型（[device_profile.go:36-46](../../caiyun/backend/internal/core/shumei/device_profile.go#L36-L46)） | [device.go:51-70](../internal/caiyun/device.go#L51-L70) 同一批机型 | 一致 |
@@ -168,7 +168,7 @@
 
 上游把"签到页"当成一个任务中心（[TASK_COVERAGE.md:25](../../caiyun/backend/docs/TASK_COVERAGE.md#L25)、[TASK_COVERAGE.md:40](../../caiyun/backend/docs/TASK_COVERAGE.md#L40)）。我们只移植了其中的"签到"动作。
 
-> 状态更新：**P0 与 P1 已在第 9 章补全**；P2–P4 仍未做（理由见 9.1）。P0 的"紧迫性"说明保留，作为当时判断依据。
+> 状态更新：**P0 与 P1 已在第 9 章补全**；P1 的任务表覆盖面在第 10 章进一步补齐（`beiyong1`、V2 回退、`105`/`478`/`1021`、`doTaskPost`、两次领奖）。P2–P4 仍未做（理由见 9.1）。P0 的"紧迫性"说明保留，作为当时判断依据。
 
 | 优先级 | 能力 | 上游实现要点 |
 |---|---|---|
@@ -212,7 +212,7 @@
 
 ## 7. 验证证据
 
-### 7.1 用例清单（核验时 47 个，补全后 67 个，见 9.3）
+### 7.1 用例清单（核验时 47 个，第一轮补全后 67 个见 9.3，第二轮补齐后 81 个见 10.4）
 
 | 包 | 文件 | 用例数 | 覆盖 |
 |---|---|---|---|
@@ -293,7 +293,7 @@ go test ./internal/caiyun/ ./internal/plugins/ -count=1
 | `internal/caiyun` | [auth_test.go](../internal/caiyun/auth_test.go) | 11（+1） | 新增：通道不可用不重试且不误判凭据失效 |
 | `internal/caiyun` | [signin_test.go](../internal/caiyun/signin_test.go) | 9 | 扩展：补签字段解析 |
 
-合计 **67 个顶层用例**（原 47 + 新增 20）。执行结果：
+合计 **67 个顶层用例**（原 47 + 新增 20；第 10.4 节补齐后为 81）。执行结果：
 
 ```text
 gofmt -l internal/    # 无输出
@@ -304,6 +304,68 @@ go test ./...         # ok caiyun / plugins / sign
 > 与 7.3 节相同的限制：本机无外网，全仓 `go build ./...` 与线上请求仍未执行，上述结果来自隔离模块（`internal/sign` + `internal/caiyun` + `internal/plugins/{util,caiyun}`）。请在联网环境补跑第 7.3 节的命令。
 
 ---
+
+## 10. 二次核验与任务表补齐（2026-12-02）
+
+第二轮独立核验（重新拉取上游 `4044ac7` 全量源码逐函数对照 + 实跑用例）的结论是：
+登录、设备指纹、签到本体、领云朵与上游一致；**任务表只覆盖了纯协议子集**，且文档里
+两处"逐字节"表述与实现不符。本章记录发现与补齐结果。
+
+### 10.1 本轮补齐项
+
+| 项 | 状态 | 落地位置 | 实现要点 |
+|---|---|---|---|
+| `105` 绑定公众号专用键 | 已补 | [tasks.go](../internal/caiyun/tasks.go) `ClickKeys` | 只发 `wechatbinding`；任务 `stepTypeSet` 含 `wechatbinding` 时发 `task,wechatbinding`（上游 [tasklist.go:1142-1147](../../caiyun/backend/internal/core/tasks/tasklist.go#L1142-L1147)） |
+| `478` 随机云朵专用键 | 已补 | 同上 | `currstep==0` 发 `randomCloudTask`，之后回到 `task`（上游 [tasklist.go:1167-1172](../../caiyun/backend/internal/core/tasks/tasklist.go#L1167-L1172)） |
+| `1021` 内置跳过 | 已补 | `taskBuiltinSkipIDs` | 不再发通用点击（上游 [tasklist.go:29-31](../../caiyun/backend/internal/core/tasks/tasklist.go#L29-L31)），领奖位仍然领 |
+| `beiyong1` 临时任务组 | 已补 | `TaskListV2` + `fetchAllTasks` | V3 成功后必读，同 ID 以临时组状态为准（上游 [tasklist.go:886-897](../../caiyun/backend/internal/core/tasks/tasklist.go#L886-L897)） |
+| V3 失败回退 V2 五组 | 已补 | `fetchAllTasks` | `beiyong1/cloudEmail/time/day/month`（上游 [tasklist.go:69](../../caiyun/backend/internal/core/tasks/tasklist.go#L69)、[:905-923](../../caiyun/backend/internal/core/tasks/tasklist.go#L905-L923)）；邮箱渠道失败仍只影响自己 |
+| `doTaskPost` 设备注册 | 已补 | `Client.RegisterTaskDevice` | 每轮任务表开头 `POST {m}/ycloud/signin/page/doTaskPost {client:"app",deviceId}`（上游 [caiyun_signin_tasks.go:248-283](../../caiyun/backend/internal/core/api/caiyun_signin_tasks.go#L248-L283)）；失败只记提示，不阻断 |
+| 动作后二次领奖 + 任务云朵回收 | 已补 | `RunTaskTable` + 插件 `postSignSteps` | 领奖 → 推进 → 再领奖（上游 [tasklist.go:129-138](../../caiyun/backend/internal/core/tasks/tasklist.go#L129-L138)）；任务表跑完再调一次 `ClaimCloud`，把任务产生的云朵当天入账（上游 [tasklist.go:367-377](../../caiyun/backend/internal/core/tasks/tasklist.go#L367-L377)） |
+| 轮间等待递增 | 已修 | `advanceTask` | `1.5s + 停滞轮数×1s`（上游 `waitForTask`，[tasklist_steps.go:88](../../caiyun/backend/internal/core/tasks/tasklist_steps.go#L88)）；测试可用 `TaskOptions.StallStep` 压到毫秒 |
+| 出票禁跟随重定向 | 已修 | `Client.Do` + `WithoutRedirects()` | 3xx 原样返回（上游 `corehttp.WithoutRedirects()`，[app_refresh.go:210](../../caiyun/backend/internal/core/auth/app_refresh.go#L210)），`auth.go` 的重定向判据因此可达 |
+
+### 10.2 文档口径修正
+
+| 原表述 | 实际情况 | 处理 |
+|---|---|---|
+| "与上游 `fp.min.js` 逐字节对齐"（README）、"官方 SDK 向量逐字节比对"（§3.4）、"逐字节校验"（包 README） | 只有 DES/AES/摘要/字段映射是逐函数对齐；整链 `data` 的键序是 Go 字典序，官方是 JS 插入序，同输入下密文不同（实测 960 hex vs 928 hex） | 三处改为"逐函数校验 + 整链明文 golden"，并新增 `TestEncodeSDKDataPlaintextGolden` 钉住明文形态与 gzip 头 |
+| 上游 Go 实现同样用 `map` 序列化 | 是 | 属上游既有行为，不是移植缺陷；服务端解析 JSON 后重算 `tn`，与键序无关 |
+
+### 10.3 仍然不补
+
+| 项 | 原因 |
+|---|---|
+| 上传类（106/110/113/522/614/615/1080/1081）、AI 类（1057/1028/585/616/618…）、分享 434、云笔记 107、回忆相册 587 | 需要真实用户行为，纯协议收益为零；`587/588` 的完成判定仍按 `state=FINISH` 处理 |
+| `409` 的上传驱动部分 | 上游先上传一次再登记 `task/task2`；移植只发点击，属存疑差异，未补 |
+| `1003`/`1005` 等专用键（`openAppPush`/`task2`） | 这些任务本身依赖上传/AI 回调，键发出去也拿不到收益 |
+| `CAIYUN_TASKLIST_SKIP_IDS` 环境变量 | 配置项而非协议能力；如需可按插件设置实现 |
+| 邮箱渠道旧版 `/signin/task/taskList` 回退 | 上游在 `newsign_139mail` 的 V3 失败时会再试旧接口（[tasklist.go:925-943](../../caiyun/backend/internal/core/tasks/tasklist.go#L925-L943)）；移植只跳过邮箱渠道，主渠道不受影响 |
+| 补签动作（`receiveRevivalReward`/`multiple`）、任务扩展翻倍（`taskExpansion`） | 与 §9.1 一致：依赖额外活动上下文，上游入口可用性本身不稳定；补签字段仍只做展示 |
+
+### 10.4 用例
+
+| 包 | 文件 | 顶层用例 | 本轮新增覆盖 |
+|---|---|---|---|
+| `internal/caiyun` | [tasks_test.go](../internal/caiyun/tasks_test.go) | 15 | 专用键（`105`/`wechatbinding`/`478`）、`1021` 只领不点、`beiyong1` 合并与状态覆盖、V3 失败回退五组、`doTaskPost` 每轮一次、动作后二次领奖 |
+| `internal/caiyun` | [codec_test.go](../internal/caiyun/codec_test.go) | 6 | 整链明文 golden + gzip 头 |
+| `internal/plugins` | [caiyun_test.go](../internal/plugins/caiyun_test.go) | 20 | 任务云朵在任务表之后被回收并写回余额 |
+
+合计 **81 个顶层用例**（`internal/caiyun` 56 + `internal/plugins` 仅 caiyun 20 + `internal/sign` 5）：
+
+```text
+gofmt -l internal/    # 无输出
+go vet ./...          # 通过
+go test ./...         # ok caiyun / plugins / sign
+```
+
+### 10.5 行为变化（升级需注意）
+
+1. 每轮任务表多 1 次 `doTaskPost`、多 1 次 `taskListV2`（`beiyong1`）；V3 失败时改为读五组 V2 而不是整轮报错。
+2. 同时开启 `caiyun_claim` 与 `caiyun_tasks` 时，签到后会领两次云朵（第二次通常为空，只在任务产生云朵时有实际动作）。`caiyun_claim=false` 时任务奖励（`receiveTask`）仍照常领，与之前一致，只是不再回收待领云朵。
+3. `1021` 不再被点击（领奖位仍领）。
+4. 出票请求不再跟随 3xx：遇到重定向直接失败，与上游一致。
+5. 任务推进的轮间等待从固定 1.5s 变为 `1.5s + 停滞×1s`，停滞场景最多多等 3s。
 
 ## 附录 A：关键常量对照
 

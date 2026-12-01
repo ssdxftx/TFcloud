@@ -6,15 +6,23 @@ package caiyun
 // 「任务表」——每天点一下就能拿云朵的浏览/入口类任务。这里移植的是
 // 其中**只靠协议就能完成**的那一部分：
 //
-//	POST /ycloud/signin/task/taskListV3          读任务表（m 域，扁平数组）
-//	GET  /ycloud/signin/task/click?key=&id=      登记一步
+//	POST /ycloud/signin/page/doTaskPost         注册任务中心设备（点击前置）
+//	POST /ycloud/signin/task/taskListV3         读任务表（m 域，扁平数组）
+//	POST /ycloud/signin/task/taskListV2         读旧版分组表（beiyong1 等五组）
+//	GET  /ycloud/signin/task/click?key=&id=     登记一步
 //	GET  /ycloud/signin/page/receiveTask?taskId= 领取任务奖励
+//
+// 任务表的读取顺序与上游一致：先读两个渠道的 V3；主渠道 V3 成功后**必须**
+// 再读一次 beiyong1 临时组，同 ID 以临时组的状态为准；主渠道 V3 整体失败时
+// 回退到 V2 的五组（beiyong1/cloudEmail/time/day/month）。邮箱渠道失败只
+// 影响它自己。
 //
 // 明确不做：上传、AI 相机、分享、邮箱回调、笔记等需要「真实用户行为」的
 // 任务。判据沿用上游的 taskClickKeys 白名单——任务的步骤只有
 // click/sendcloud/finish 三种标记时才发通用点击；出现其它步骤类型说明
 // 必须由真实行为推进，通用点击既无效也会污染上游计数，因此整条跳过并计入
-// Skipped，交由人工处理。
+// Skipped，交由人工处理。105（绑定公众号）与 478（随机云朵）有专用键，
+// 1021（邮件通知奖励）上游内置跳过，三者都不走通用白名单。
 //
 // 任务表是状态机：一次点击只代表「这一格被受理」，完成与否必须回读任务表
 // 确认（currstep/process 前进或 state=FINISH），与签到一样不信任 code=0。
@@ -38,7 +46,22 @@ const (
 	// 单条任务最多推进 8 轮（上游一致），连续 3 轮没有进展即放弃。
 	taskMaxRounds  = 8
 	taskStallLimit = 3
+	// 临时活动任务组：V3 之后必须再读一次，组内状态覆盖同 ID 的 V3 记录。
+	taskTemporaryGroup = "beiyong1"
 )
+
+// taskV2Groups 对应上游 taskListV2Groups：V3 不可用时按这五组回退。
+var taskV2Groups = []string{"beiyong1", "cloudEmail", "time", "day", "month"}
+
+// taskRandomCloudTaskIDs 是服务端用专用键登记的「随机云朵」任务：
+// 首格发 randomCloudTask，之后才退回通用 task。
+var taskRandomCloudTaskIDs = map[int]bool{478: true}
+
+// taskBuiltinSkipIDs 是上游内置跳过的任务：它们的推进由独立模块负责，
+// 通用点击代替不了每日设备状态，点了只会污染上游计数。
+var taskBuiltinSkipIDs = map[int]string{
+	1021: "邮件通知奖励由消息推送奖励模块处理",
+}
 
 // SignInTask 是 taskListV3 返回的一项任务。
 type SignInTask struct {
@@ -55,6 +78,18 @@ type SignInTask struct {
 	Button      map[string]map[string]any `json:"button"`
 	// MarketName 标明这条任务来自哪张任务表，回写时不能混用。
 	MarketName string `json:"-"`
+	// Group 是旧版分组表的分组名（beiyong1/cloudEmail/…）；V3 任务为空。
+	Group string `json:"-"`
+}
+
+// HasStep 判断任务是否声明了某个步骤类型（大小写不敏感）。
+func (t SignInTask) HasStep(step string) bool {
+	for _, item := range t.StepTypeSet {
+		if strings.EqualFold(strings.TrimSpace(item), step) {
+			return true
+		}
+	}
+	return false
 }
 
 // Completed 表示服务端已确认任务完成。
@@ -89,6 +124,14 @@ func (t SignInTask) Claimable() bool {
 
 // ClickKeys 返回这条任务可以安全发出的点击键；返回空表示纯协议做不到。
 func (t SignInTask) ClickKeys() []string {
+	// 105「绑定公众号」没有协议侧动作；用户手动绑定后，下一轮发
+	// wechatbinding 就能被服务端收单（上游同样每轮都发这个键）。
+	if t.ID == 105 {
+		return []string{"wechatbinding"}
+	}
+	if t.HasStep("wechatbinding") {
+		return []string{"task", "wechatbinding"}
+	}
 	// 549（通知奖励）只有 canReceive 置位时才能领，未置位时点击无意义。
 	if t.ID == 549 {
 		seen, canReceive := false, false
@@ -108,6 +151,13 @@ func (t SignInTask) ClickKeys() []string {
 			return []string{"task2"}
 		}
 		return []string{"task", "task2"}
+	}
+	// 478 这类随机云朵任务首格必须发专用键，之后才回到通用 task。
+	if taskRandomCloudTaskIDs[t.ID] {
+		if t.CurrStep == 0 {
+			return []string{"randomCloudTask"}
+		}
+		return []string{"task"}
 	}
 	clickable := false
 	for _, stepType := range t.StepTypeSet {
@@ -187,6 +237,69 @@ func (c *Client) TaskList(ctx context.Context, market string) ([]SignInTask, err
 	return envelope.Result, nil
 }
 
+// TaskListV2 读取旧版任务表的一个分组（/signin/task/taskListV2）。
+//
+// 上游在 V3 成功后仍会再读一次 beiyong1（临时活动组），V3 整体不可用时
+// 则按五组回退。请求头只有活动页那套（不带 activityId 之外的差异），
+// 请求体没有 client 字段，这点与 V3 不同。
+func (c *Client) TaskListV2(ctx context.Context, group string) ([]SignInTask, error) {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		return nil, fmt.Errorf("任务分组不能为空")
+	}
+	resp, err := c.PostJSON(ctx, c.ep.MobileMarket+"/signin/task/taskListV2", c.receiveHeaders(), map[string]any{
+		"marketname":    signInMarketMain,
+		"clientVersion": marketClientVer,
+		"group":         group,
+	}, WithoutRetries(), WithTimeout(20*time.Second))
+	if err != nil {
+		return nil, fmt.Errorf("读取任务分组 %s 失败：%w", group, err)
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, fmt.Errorf("任务分组 %s HTTP %d", group, resp.Status)
+	}
+	var envelope struct {
+		Code    flexibleCode            `json:"code"`
+		Message string                  `json:"message"`
+		Msg     string                  `json:"msg"`
+		Success bool                    `json:"success"`
+		Result  map[string][]SignInTask `json:"result"`
+	}
+	if err := json.Unmarshal(resp.Body, &envelope); err != nil {
+		return nil, fmt.Errorf("解析任务分组 %s 失败：%w", group, err)
+	}
+	message := firstNonEmpty(envelope.Msg, envelope.Message)
+	if !flexibleSuccess(envelope.Code, envelope.Success, message) {
+		return nil, fmt.Errorf("任务分组 %s 返回失败：code=%s %s", group,
+			firstNonEmpty(string(envelope.Code), "missing"), firstNonEmpty(message, "上游未返回原因"))
+	}
+	tasks := envelope.Result[group]
+	for i := range tasks {
+		tasks[i].MarketName = signInMarketMain
+		tasks[i].Group = group
+	}
+	return tasks, nil
+}
+
+// RegisterTaskDevice 复刻上游 registerTaskDevice：
+// POST /signin/page/doTaskPost {client:"app",deviceId}。不注册会导致部分
+// 任务点击被拒，因此放在任务表运行的最前面。
+func (c *Client) RegisterTaskDevice(ctx context.Context) error {
+	deviceID := strings.TrimSpace(c.deviceID)
+	if deviceID == "" {
+		return fmt.Errorf("任务中心注册缺少设备标识")
+	}
+	resp, err := c.PostJSON(ctx, c.ep.MobileMarket+"/signin/page/doTaskPost",
+		c.taskHeaders(signInMarketMain), map[string]any{
+			"client":   "app",
+			"deviceId": deviceID,
+		}, WithoutRetries(), WithTimeout(20*time.Second))
+	if err != nil {
+		return fmt.Errorf("任务中心设备注册失败：%w", err)
+	}
+	return c.taskEnvelopeError(resp.Status, resp.Body, "任务中心设备注册")
+}
+
 // ClickTask 登记任务的一步。变更类 GET，禁止重试。
 func (c *Client) ClickTask(ctx context.Context, market, key string, id int) error {
 	if id <= 0 {
@@ -240,6 +353,8 @@ type TaskOptions struct {
 	Claim bool          // 领取已完成任务的奖励
 	Act   bool          // 执行纯协议任务（点击推进）
 	Delay time.Duration // 每轮等待，0 用 taskRoundDelay
+	// StallStep 是「每停滞一轮」额外等待的时间，0 用 1s（上游 waitForTask 口径）。
+	StallStep time.Duration
 }
 
 // TaskRun 是一次任务表运行的汇总。
@@ -247,7 +362,7 @@ type TaskRun struct {
 	Claimed int      // 领到奖励的任务数
 	Done    []string // 本轮服务端确认完成的任务
 	Pending []string // 本轮未能确认完成的任务
-	Skipped int      // 需要真实行为、跳过的任务数
+	Skipped int      // 需要真实行为或内置跳过、本轮未推进的任务数
 	Issues  []string // 逐条问题说明
 }
 
@@ -269,7 +384,9 @@ func (r *TaskRun) Summary() string {
 	return strings.Join(parts, "，")
 }
 
-// RunTaskTable 依次处理两个渠道的任务表：先领已完成任务的奖励，再推进纯协议任务。
+// RunTaskTable 是任务表的一整轮：注册设备 → 读全量任务 → 领奖 → 推进 →
+// 再领一次奖。顺序与上游 TaskListTask.Run 一致（两次 receiveCompletedTaskRewards
+// 分别覆盖历史完成与本轮刚完成的任务）。
 func (c *Client) RunTaskTable(ctx context.Context, opts TaskOptions) (*TaskRun, error) {
 	run := &TaskRun{}
 	if !opts.Claim && !opts.Act {
@@ -278,58 +395,136 @@ func (c *Client) RunTaskTable(ctx context.Context, opts TaskOptions) (*TaskRun, 
 	if err := c.WarmUp(ctx); err != nil {
 		return run, err
 	}
+	// 上游 registerTaskDevice：不注册会让部分任务点击被拒。失败只记提示，
+	// 因为历史上这条注册失败也不阻断整轮。
+	if err := c.RegisterTaskDevice(ctx); err != nil {
+		run.Issues = append(run.Issues, err.Error())
+	}
 	delay := opts.Delay
 	if delay <= 0 {
 		delay = taskRoundDelay
 	}
-	for _, market := range []string{signInMarketMain, signInMarketMail} {
+	stallStep := opts.StallStep
+	if stallStep <= 0 {
+		stallStep = time.Second
+	}
+
+	items, err := c.fetchAllTasks(ctx, run)
+	if err != nil {
+		return run, err
+	}
+	// 1. 先领已完成未领取的奖励（上游第一次 receiveCompletedTaskRewards）。
+	if opts.Claim {
+		c.claimTaskRewards(ctx, items, run)
+	}
+	if !opts.Act {
+		return run, nil
+	}
+
+	// 2. 领过奖才需要重读：领奖会改变任务状态，避免基于旧快照点击。
+	if opts.Claim {
+		if latest, latestErr := c.fetchAllTasks(ctx, run); latestErr == nil {
+			items = latest
+		}
+	}
+	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return run, err
 		}
-		tasks, err := c.TaskList(ctx, market)
-		if err != nil {
-			if market == signInMarketMail {
-				// 邮箱任务表缺失不影响主渠道，记一条说明继续。
-				run.Issues = append(run.Issues, "邮箱任务表读取失败："+err.Error())
-				continue
-			}
-			return run, fmt.Errorf("读取任务表失败：%w", err)
+		c.advanceTask(ctx, item, run, delay, stallStep)
+	}
+
+	// 3. 再领一次：覆盖本轮刚点完成的任务（上游第二次 receiveCompletedTaskRewards）。
+	if opts.Claim {
+		if latest, latestErr := c.fetchAllTasks(ctx, run); latestErr == nil {
+			items = latest
 		}
-		if opts.Claim {
-			c.claimTaskRewards(ctx, market, tasks, run)
-		}
-		if !opts.Act {
-			continue
-		}
-		// 领奖会改变任务状态，推进前重新读一次，避免基于旧快照点击。
-		if latest, err := c.TaskList(ctx, market); err == nil {
-			tasks = latest
-		}
-		for _, task := range tasks {
-			if err := ctx.Err(); err != nil {
-				return run, err
-			}
-			c.advanceTask(ctx, market, task, run, delay)
-		}
+		c.claimTaskRewards(ctx, items, run)
 	}
 	return run, nil
 }
 
+// taskItem 是一条任务加上它的来源：V3 渠道（Group 为空）或旧版分组。
+type taskItem struct {
+	Task   SignInTask
+	Market string
+	Group  string
+}
+
+// fetchAllTasks 按上游 fetchAllTaskItems 的顺序汇总任务表：
+// 两张 V3 表 → 主渠道再合并 beiyong1 临时组 → 主渠道 V3 失败时回退 V2 五组。
+func (c *Client) fetchAllTasks(ctx context.Context, run *TaskRun) ([]taskItem, error) {
+	items := make([]taskItem, 0, 32)
+	seen := make(map[string]int)
+	add := func(market, group string, task SignInTask) {
+		task.MarketName = market
+		task.Group = group
+		key := fmt.Sprintf("%s/%d", market, task.ID)
+		if index, exists := seen[key]; exists {
+			// 临时组的状态更新：后续读取以它为准。
+			if group == taskTemporaryGroup {
+				items[index] = taskItem{Task: task, Market: market, Group: group}
+			}
+			return
+		}
+		seen[key] = len(items)
+		items = append(items, taskItem{Task: task, Market: market, Group: group})
+	}
+
+	for _, market := range []string{signInMarketMain, signInMarketMail} {
+		tasks, err := c.TaskList(ctx, market)
+		if err != nil {
+			if market == signInMarketMail {
+				// 邮箱渠道缺失不影响主渠道，记一条说明继续。
+				run.Issues = append(run.Issues, "邮箱任务表读取失败："+err.Error())
+				continue
+			}
+			// 主渠道 V3 整体不可用：回退 V2 五组，任一失败即整轮失败。
+			run.Issues = append(run.Issues, "主渠道 V3 任务表不可用，已回退旧版分组："+err.Error())
+			for _, group := range taskV2Groups {
+				groupTasks, groupErr := c.TaskListV2(ctx, group)
+				if groupErr != nil {
+					return nil, fmt.Errorf("回退旧版任务表失败（%s）：%w", group, groupErr)
+				}
+				for _, task := range groupTasks {
+					add(market, group, task)
+				}
+			}
+			continue
+		}
+		for _, task := range tasks {
+			add(market, "", task)
+		}
+		if market == signInMarketMain {
+			// 临时活动组与 V3 合并处理；读不到视为整轮失败（上游同样如此）。
+			temporary, tempErr := c.TaskListV2(ctx, taskTemporaryGroup)
+			if tempErr != nil {
+				return nil, fmt.Errorf("获取临时任务列表失败：%w", tempErr)
+			}
+			for _, task := range temporary {
+				add(market, taskTemporaryGroup, task)
+			}
+		}
+	}
+	return items, nil
+}
+
 // claimTaskRewards 领取「已完成但没点领取」的任务奖励。
-func (c *Client) claimTaskRewards(ctx context.Context, market string, tasks []SignInTask, run *TaskRun) {
-	for _, task := range tasks {
+func (c *Client) claimTaskRewards(ctx context.Context, items []taskItem, run *TaskRun) {
+	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return
 		}
+		task := item.Task
 		switch {
 		case (task.ID == 1003 || task.ID == 1021) && task.Claimable():
 			// V3 的这两个领奖位走 receiveTask，不出现在 receiveList 里。
-		case task.State == "" && task.Status == 1 && !(market == signInMarketMain && (task.ID == 587 || task.ID == 588)):
+		case task.State == "" && task.Status == 1 && !(item.Market == signInMarketMain && (task.ID == 587 || task.ID == 588)):
 			// 旧版 status=1 表示完成未领取；587/588 的 status 不可信，必须走 state。
 		default:
 			continue
 		}
-		if err := c.ReceiveTaskReward(ctx, market, task.ID); err != nil {
+		if err := c.ReceiveTaskReward(ctx, item.Market, task.ID); err != nil {
 			run.Issues = append(run.Issues, task.Label()+" 领奖失败："+err.Error())
 			continue
 		}
@@ -339,8 +534,15 @@ func (c *Client) claimTaskRewards(ctx context.Context, market string, tasks []Si
 }
 
 // advanceTask 用通用点击推进一条纯协议任务，每轮都回读确认。
-func (c *Client) advanceTask(ctx context.Context, market string, task SignInTask, run *TaskRun, delay time.Duration) {
+func (c *Client) advanceTask(ctx context.Context, item taskItem, run *TaskRun, delay, stallStep time.Duration) {
+	task := item.Task
 	if task.ID <= 0 || task.Completed() || task.Disabled() {
+		return
+	}
+	if reason, skip := taskBuiltinSkipIDs[task.ID]; skip {
+		// 上游内置跳过：这类任务由独立模块推进，通用点击会污染计数。
+		_ = reason
+		run.Skipped++
 		return
 	}
 	keys := task.ClickKeys()
@@ -360,16 +562,17 @@ func (c *Client) advanceTask(ctx context.Context, market string, task SignInTask
 			return
 		}
 		for _, key := range keys {
-			if err := c.ClickTask(ctx, market, key, task.ID); err != nil {
+			if err := c.ClickTask(ctx, item.Market, key, task.ID); err != nil {
 				run.Issues = append(run.Issues, label+" "+err.Error())
 				run.Pending = append(run.Pending, label)
 				return
 			}
 		}
-		if err := sleepContext(ctx, delay); err != nil {
+		// 上游 waitForTask：1.5s 起，每停滞一轮多等 1s，给服务端回调留时间。
+		if err := sleepContext(ctx, delay+time.Duration(stalled)*stallStep); err != nil {
 			return
 		}
-		current, err := c.findTask(ctx, market, task.ID)
+		current, err := c.findTaskIn(ctx, item, task.ID)
 		if err != nil {
 			run.Issues = append(run.Issues, label+" 完成状态查询失败："+err.Error())
 			run.Pending = append(run.Pending, label)
@@ -402,9 +605,15 @@ func (c *Client) advanceTask(ctx context.Context, market string, task SignInTask
 	run.Pending = append(run.Pending, label)
 }
 
-// findTask 在当前渠道任务表里按 ID 找一条任务；找不到返回 nil, nil。
-func (c *Client) findTask(ctx context.Context, market string, id int) (*SignInTask, error) {
-	tasks, err := c.TaskList(ctx, market)
+// findTaskIn 按任务来源回读状态：旧版分组走 taskListV2，V3 走对应渠道。
+func (c *Client) findTaskIn(ctx context.Context, item taskItem, id int) (*SignInTask, error) {
+	var tasks []SignInTask
+	var err error
+	if item.Group != "" {
+		tasks, err = c.TaskListV2(ctx, item.Group)
+	} else {
+		tasks, err = c.TaskList(ctx, item.Market)
+	}
 	if err != nil {
 		return nil, err
 	}
