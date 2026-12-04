@@ -178,6 +178,17 @@ type HTTP struct {
 
 func NewHTTP() *HTTP {
 	return &HTTP{Client: &http.Client{
+		Timeout: 25 * time.Second,
+		// 与 PHP 版 CurlJsonHttpClient/CurlSportHttpClient 一致：默认不跟随 3xx。
+		// 需要抓 Location 或跟随登录跳转的调用方显式使用 NoRedirect/FollowRedirect。
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+// NewHTTPFollow 返回遵循安全重定向策略的客户端。移动云盘等上游默认
+// 使用 Go 原生跟随行为，需要保留该语义时使用此构造函数。
+func NewHTTPFollow() *HTTP {
+	return &HTTP{Client: &http.Client{
 		Timeout:       25 * time.Second,
 		CheckRedirect: checkRedirect,
 	}}
@@ -228,6 +239,8 @@ type RequestOptions struct {
 	Referer  string
 	// NoRedirect 让 3xx 原样返回（用于抓 Location）
 	NoRedirect bool
+	// FollowRedirect 显式允许跟随 3xx，并启用跨域/私网/非 HTTPS 防护。
+	FollowRedirect bool
 }
 
 type Response struct {
@@ -293,6 +306,10 @@ func (h *HTTP) Do(ctx context.Context, method, target string, opts RequestOption
 	if opts.NoRedirect {
 		clone := *h.Client
 		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &clone
+	} else if opts.FollowRedirect {
+		clone := *h.Client
+		clone.CheckRedirect = checkRedirect
 		client = &clone
 	}
 	resp, err := client.Do(req)

@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"tfcloud/internal/sign"
 )
@@ -96,7 +95,7 @@ func sportSteps(c *sign.Context) int {
 	minimum := clampInt(c.IntSetting("min_steps", 18000), 1, 98800)
 	maximum := clampInt(c.IntSetting("max_steps", 25000), minimum, 98800)
 	if sign.ValueBool(c.Setting("progressive_by_time", false)) {
-		now := time.Now()
+		now := nowCST()
 		minutes := now.Hour()*60 + now.Minute()
 		rate := float64(minutes) / (22 * 60)
 		if rate > 1 {

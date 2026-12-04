@@ -349,7 +349,8 @@ func (c *cloud189Client) passwordLoginForMobile(ctx context.Context, username, p
 			"clientType":  {"wap"},
 			"redirectURL": {"https://m.cloud.189.cn/zhuanti/2021/shakeLottery/index.html"},
 		},
-		Headers: c.webHeaders(),
+		Headers:        c.webHeaders(),
+		FollowRedirect: true,
 	})
 	if err != nil {
 		return "", err
@@ -365,7 +366,7 @@ func (c *cloud189Client) passwordLoginForMobile(ctx context.Context, username, p
 	if !strings.HasPrefix(autoLoginURL, "http") {
 		autoLoginURL = "https://m.cloud.189.cn/" + strings.TrimLeft(autoLoginURL, "/")
 	}
-	redirect, err := c.http.Get(ctx, autoLoginURL, sign.RequestOptions{Headers: c.webHeaders()})
+	redirect, err := c.http.Get(ctx, autoLoginURL, sign.RequestOptions{Headers: c.webHeaders(), FollowRedirect: true})
 	if err != nil {
 		return "", err
 	}
@@ -407,7 +408,7 @@ func (c *cloud189Client) passwordLoginForMobile(ctx context.Context, username, p
 	if parsed.RawQuery != "" {
 		loginURL += "?" + parsed.RawQuery
 	}
-	loginPage, err := c.http.Get(ctx, loginURL, sign.RequestOptions{Headers: c.authHeaders()})
+	loginPage, err := c.http.Get(ctx, loginURL, sign.RequestOptions{Headers: c.authHeaders(), FollowRedirect: true})
 	if err != nil {
 		return "", err
 	}
@@ -470,7 +471,8 @@ func (c *cloud189Client) getLoginForm(ctx context.Context) (url.Values, error) {
 			"returnURL":  {cloud189ReturnURL},
 			"timeStamp":  {strconv.FormatInt(nowMillis(), 10)},
 		},
-		Headers: c.webHeaders(),
+		Headers:        c.webHeaders(),
+		FollowRedirect: true,
 	})
 	if err != nil {
 		return nil, err

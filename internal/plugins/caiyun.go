@@ -270,6 +270,9 @@ func (p *Caiyun) newClient(creds map[string]any) (*caiyun.Client, error) {
 		identity.DeviceID = caiyun.NormalizeDeviceID(deviceID)
 		identity.SMID = strings.TrimSpace(sign.ValueString(creds["smid"]))
 		identity.Registered = true
+		if raw, ok := creds["device_registered"]; ok {
+			identity.Registered = sign.ValueBool(raw)
+		}
 	}
 	return caiyun.NewClient(caiyun.WithDeviceIdentity(identity)), nil
 }
@@ -277,14 +280,21 @@ func (p *Caiyun) newClient(creds map[string]any) (*caiyun.Client, error) {
 // bootstrapDevice 注册数美设备指纹并播种 cookie。
 func (s *caiyunSession) bootstrapDevice(ctx context.Context) error {
 	if strings.TrimSpace(sign.ValueString(s.creds["device_id"])) != "" {
-		// 用户自带 deviceId：直接使用，不再注册。
-		s.identity = caiyun.DeviceIdentity{
-			DeviceID:   s.client.DeviceID(),
-			SMID:       s.client.SMID(),
-			UserAgent:  s.client.UserAgent(),
-			Registered: true,
+		// 用户自带或上一次真实注册成功的 deviceId 可信；降级 ID 标记为
+		// device_registered=false，下次运行仍会尝试重新注册。
+		registered := true
+		if raw, ok := s.creds["device_registered"]; ok {
+			registered = sign.ValueBool(raw)
 		}
-		return nil
+		if registered {
+			s.identity = caiyun.DeviceIdentity{
+				DeviceID:   s.client.DeviceID(),
+				SMID:       s.client.SMID(),
+				UserAgent:  s.client.UserAgent(),
+				Registered: true,
+			}
+			return nil
+		}
 	}
 	registerCtx, cancel := context.WithTimeout(ctx, caiyunDeviceTimeout)
 	defer cancel()
@@ -306,6 +316,7 @@ func (s *caiyunSession) bootstrapDevice(ctx context.Context) error {
 		if smid := strings.TrimSpace(s.client.SMID()); smid != "" {
 			s.creds["smid"] = smid
 		}
+		s.creds["device_registered"] = false
 		s.changed = true
 		return nil
 	}
@@ -315,6 +326,7 @@ func (s *caiyunSession) bootstrapDevice(ctx context.Context) error {
 	if identity.SMID != "" {
 		s.creds["smid"] = identity.SMID
 	}
+	s.creds["device_registered"] = true
 	s.changed = true
 	return nil
 }
@@ -453,7 +465,7 @@ func (s *caiyunSession) credentialsPatch() map[string]any {
 		return nil
 	}
 	patch := map[string]any{}
-	for _, key := range []string{"authorization", "jwt_token", "jwt_token_expires_at", "device_id", "smid"} {
+	for _, key := range []string{"authorization", "jwt_token", "jwt_token_expires_at", "device_id", "smid", "device_registered"} {
 		if value, ok := s.creds[key]; ok {
 			if text := sign.ValueString(value); text != "" {
 				patch[key] = value

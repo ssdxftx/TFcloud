@@ -447,6 +447,7 @@ func (s *AccountService) MergeRuntimeCredentials(accountID int64, patch map[stri
 		"live_buvid": true, "buvid3": true, "buvid4": true,
 		// 移动云盘：authorization 与 JWT 都会在服务端被刷新，需要回写。
 		"authorization": true, "jwt_token": true, "jwt_token_expires_at": true, "smid": true,
+		"device_registered": true,
 	}
 	filtered := map[string]any{}
 	for k, v := range patch {
@@ -462,6 +463,12 @@ func (s *AccountService) MergeRuntimeCredentials(accountID int64, patch map[stri
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// 先取得写锁再读取最新凭据，避免多实例同时刷新时后写覆盖先写。
+	// SQLite 的事务快照在第一次读时建立；先做一次同值 UPDATE 可确保
+	// 后续读到的是进入临界区前已经提交的最新令牌。
+	if _, err := tx.Exec(`UPDATE TF_plugin_credentials SET updated_at=updated_at WHERE account_id=?`, accountID); err != nil {
+		return err
+	}
 	var acc model.PluginAccount
 	if err := tx.Get(&acc, `SELECT * FROM TF_plugin_accounts WHERE id = ? AND deleted_at IS NULL`, accountID); err != nil {
 		return respond.NotFound("平台账号不存在")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -80,6 +81,25 @@ func newTestRequest(t *testing.T, method, target string) *http.Request {
 		t.Fatal(err)
 	}
 	return req
+}
+
+func TestDefaultClientDoesNotFollowRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/next", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("followed"))
+	}))
+	defer target.Close()
+
+	resp, err := NewHTTP().Get(context.Background(), target.URL+"/start", RequestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != http.StatusFound || string(resp.Body) == "followed" {
+		t.Fatalf("默认不应跟随重定向: status=%d body=%q", resp.Status, resp.Body)
+	}
 }
 
 func TestRawQueryPreservesOrderAndDefaultUserAgent(t *testing.T) {

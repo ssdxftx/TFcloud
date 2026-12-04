@@ -263,7 +263,7 @@ func (c *Client) Endpoints() Endpoints { return c.ep }
 // NewClient 构造默认客户端：复用 sign 包的出站安全策略（HTTPS-only 重定向、
 // 拒绝内网跳转），再叠加移动云盘需要的 cookie jar 与 IPv4 优先拨号。
 func NewClient(options ...Option) *Client {
-	base := sign.NewHTTP()
+	base := sign.NewHTTPFollow()
 	jar, _ := cookiejar.New(nil)
 	c := &Client{
 		hc: &http.Client{

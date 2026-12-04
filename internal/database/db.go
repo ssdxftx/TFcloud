@@ -53,7 +53,9 @@ func Open(path string) (*Store, error) {
 	}
 
 	dsn := buildDSN(path)
-	write, err := sqlx.Open("sqlite", dsn)
+	// 写事务一律 IMMEDIATE：多实例启动/刷新时先拿写锁再读快照，
+	// 避免两个进程基于同一旧快照提交导致迁移或凭据更新丢失。
+	write, err := sqlx.Open("sqlite", dsn+"&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败: %w", err)
 	}

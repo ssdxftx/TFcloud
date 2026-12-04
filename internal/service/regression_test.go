@@ -428,6 +428,102 @@ func TestLiveOutcome(t *testing.T) {
 	}
 }
 
+func TestExpireStaleSessionsKeepsRetryingTaskProgress(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	taskID := insertTestTask(t, store, userID, accountID, "live-retrying", QueueBilibiliLive)
+	if _, err := store.Write.Exec(`UPDATE TF_sign_tasks SET status='retrying' WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	old := database.Ts(time.Now().Add(-30 * time.Minute))
+	if _, err := store.Write.Exec(`INSERT INTO TF_bilibili_live_sessions
+		(session_no, task_id, run_id, user_id, account_id, status, target_heartbeat_count, max_failures, max_rooms,
+		 settings_json, expires_at, started_at, created_at, updated_at)
+		VALUES('retry-session', ?, 1, ?, ?, 'running', 70, 5, 5, '{}', ?, ?, ?, ?)`,
+		taskID, userID, accountID, database.Ts(time.Now().Add(time.Hour)), old, old, old); err != nil {
+		t.Fatal(err)
+	}
+	svc := &LiveService{store: store}
+	svc.expireStaleSessions()
+	var status string
+	if err := store.Read.Get(&status, `SELECT status FROM TF_bilibili_live_sessions WHERE session_no='retry-session'`); err != nil {
+		t.Fatal(err)
+	}
+	if status != "running" {
+		t.Fatalf("retrying 任务的有效会话不应被过期，实际 %q", status)
+	}
+}
+
+func TestLiveFinishPersistsSkippedCounts(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	now := database.Now()
+	res, err := store.Write.Exec(`INSERT INTO TF_sign_tasks
+		(task_no, user_id, account_id, plugin_code, queue_name, action, trigger_type, status,
+		 attempts, max_attempts, locked_by, created_at, updated_at)
+		VALUES('live-finish', ?, ?, 'bilibili', 'bilibili_live', 'live_fans_medal', 'schedule', 'running',
+		 1, 24, 'worker-live', ?, ?)`, userID, accountID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := res.LastInsertId()
+	var task model.SignTask
+	if err := store.Read.Get(&task, `SELECT * FROM TF_sign_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	svc := &LiveService{store: store}
+	runID, err := svc.startRun(&task, "worker-live", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.finish(&task, nil, runID, "partial", 2, 0, 3, 1, "BILIBILI_LIVE_PARTIAL", "混合结果",
+		map[string]any{"rooms_succeeded": 2, "rooms_skipped": 3, "rooms_failed": 1})
+
+	var gotTask struct {
+		Total   int `db:"total_count"`
+		Success int `db:"success_count"`
+		Already int `db:"already_count"`
+		Skipped int `db:"skipped_count"`
+		Failed  int `db:"failed_count"`
+	}
+	if err := store.Read.Get(&gotTask, `SELECT total_count, success_count, already_count, skipped_count, failed_count
+		FROM TF_sign_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if gotTask.Total != 6 || gotTask.Success != 2 || gotTask.Already != 0 || gotTask.Skipped != 3 || gotTask.Failed != 1 {
+		t.Fatalf("任务计数不正确: %+v", gotTask)
+	}
+	var gotRun struct {
+		Total   int    `db:"total_count"`
+		Success int    `db:"success_count"`
+		Already int    `db:"already_count"`
+		Skipped int    `db:"skipped_count"`
+		Failed  int    `db:"failed_count"`
+		Summary string `db:"summary_json"`
+	}
+	if err := store.Read.Get(&gotRun, `SELECT total_count, success_count, already_count, skipped_count, failed_count, summary_json
+		FROM TF_sign_runs WHERE id=?`, runID); err != nil {
+		t.Fatal(err)
+	}
+	if gotRun.Total != 6 || gotRun.Success != 2 || gotRun.Already != 0 || gotRun.Skipped != 3 || gotRun.Failed != 1 {
+		t.Fatalf("运行计数不正确: %+v", gotRun)
+	}
+	if !strings.Contains(gotRun.Summary, `"skipped":3`) {
+		t.Fatalf("运行摘要缺少 skipped: %s", gotRun.Summary)
+	}
+}
+
+func TestLiveJSONCodeMissingIsFailure(t *testing.T) {
+	if got := liveJSONCode(&sign.Response{JSON: map[string]any{}}); got != -1 {
+		t.Fatalf("缺少 code 应视为失败，实际 %d", got)
+	}
+	if got := liveJSONCode(&sign.Response{JSON: map[string]any{"code": 0}}); got != 0 {
+		t.Fatalf("显式 code=0 应视为成功，实际 %d", got)
+	}
+}
+
 func TestLiveSettingsAndDuration(t *testing.T) {
 	settings := map[string]any{
 		"live_heartbeat_count":     float64(123),
@@ -478,6 +574,33 @@ func TestLiveRetryRetriesTransientButNotCredentialFailure(t *testing.T) {
 	})
 	if err == nil || attempts != 1 {
 		t.Fatalf("凭据失效不应重试: err=%v attempts=%d", err, attempts)
+	}
+}
+
+func TestRequeueFailedTodayHasNoTimeGate(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	taskID := insertTestTask(t, store, userID, accountID, "tieba-failed", QueueDefault)
+	now := database.Now()
+	if _, err := store.Write.Exec(`UPDATE TF_sign_tasks SET status='failed', schedule_date=?,
+		last_error_code='UPSTREAM_REQUEST_FAILED', last_error_message='上游请求失败', attempts=2, max_attempts=24,
+		finished_at=? WHERE id=?`, now[:10], now, taskID); err != nil {
+		t.Fatal(err)
+	}
+	svc := &TaskService{store: store}
+	if n := svc.RequeueFailedToday(10); n != 1 {
+		t.Fatalf("贴吧失败任务应随时进入补签队列，实际 %d", n)
+	}
+	var status, code string
+	if err := store.Read.Get(&status, `SELECT status FROM TF_sign_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Read.Get(&code, `SELECT last_error_code FROM TF_sign_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if status != "retrying" || code != "UPSTREAM_REQUEST_FAILED" {
+		t.Fatalf("补签状态不正确: status=%s code=%s", status, code)
 	}
 }
 

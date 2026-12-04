@@ -701,14 +701,17 @@ func TestCaiyunReloginsWhenJWTRejected(t *testing.T) {
 }
 
 // TestCaiyunFallbackDeviceIDPersists 覆盖设备注册失败后的降级身份：
-// 降级 ID 必须回写，下一次运行不能重新随机。
+// 降级 ID 必须回写且标记为未注册，下一次运行继续尝试注册；成功后恢复可信状态。
 func TestCaiyunFallbackDeviceIDPersists(t *testing.T) {
 	var deviceCalls int32
 	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/deviceprofile"):
-			atomic.AddInt32(&deviceCalls, 1)
-			w.WriteHeader(http.StatusInternalServerError)
+			if atomic.AddInt32(&deviceCalls, 1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":1100,"detail":{"deviceId":"recovered-device"}}`))
 		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"total":7}}`))
 		default:
@@ -731,6 +734,9 @@ func TestCaiyunFallbackDeviceIDPersists(t *testing.T) {
 	if strings.TrimSpace(deviceID) == "" {
 		t.Fatalf("设备注册失败后应回写降级 device_id: %v", result.Credentials)
 	}
+	if result.Credentials["device_registered"] != false {
+		t.Fatalf("降级设备必须标记为未注册: %v", result.Credentials)
+	}
 	merged := map[string]any{}
 	for k, v := range creds {
 		merged[k] = v
@@ -738,15 +744,22 @@ func TestCaiyunFallbackDeviceIDPersists(t *testing.T) {
 	for k, v := range result.Credentials {
 		merged[k] = v
 	}
-	if _, err := plugin.Execute(context.Background(), &sign.Context{
+	recovered, err := plugin.Execute(context.Background(), &sign.Context{
 		Action:      "daily_sign",
 		Credentials: merged,
 		Settings:    caiyunSignOnlyNoWarmUp(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("第二次执行失败: %v", err)
 	}
-	if got := atomic.LoadInt32(&deviceCalls); got != 1 {
-		t.Fatalf("已有降级 device_id 时不应重复注册，实际注册 %d 次", got)
+	if got := atomic.LoadInt32(&deviceCalls); got != 2 {
+		t.Fatalf("降级设备应在下次运行重新注册，实际注册 %d 次", got)
+	}
+	if recovered.Credentials["device_registered"] != true {
+		t.Fatalf("注册成功后应标记为可信设备: %v", recovered.Credentials)
+	}
+	if got, _ := recovered.Credentials["device_id"].(string); got == deviceID {
+		t.Fatalf("注册成功应切换到服务端设备 ID，实际仍为 %q", got)
 	}
 }
 

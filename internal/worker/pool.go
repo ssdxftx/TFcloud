@@ -32,7 +32,7 @@ func NewPool(cfg *config.Config, store *database.Store, tasks *service.TaskServi
 func (p *Pool) Start(ctx context.Context) {
 	if p.cfg.SignSchedulerEnabled {
 		p.goLoop(ctx, "scheduler", p.cfg.SignSchedulerInterval, func() { p.tasks.DispatchDue(100) })
-		p.goLoop(ctx, "nightly-retry", 10*time.Minute, func() { p.tasks.RequeueFailedToday(200) })
+		p.goLoop(ctx, "nightly-retry", 10*time.Minute, func() { p.tasks.RequeueFailedEvening(200) })
 	}
 	if p.cfg.SignWorkerEnabled {
 		for i := 1; i <= maxInt(1, p.cfg.SignWorkerCount); i++ {
@@ -45,6 +45,7 @@ func (p *Pool) Start(ctx context.Context) {
 		}
 	}
 	if p.cfg.TiebaRetryEnabled {
+		p.goLoop(ctx, "tieba-requeue", 30*time.Second, func() { p.tasks.RequeueFailedToday(200) })
 		id := p.workerID("tieba", 1)
 		p.goWorker(ctx, "tieba-retry", 30*time.Second, func() {
 			if task, ok := p.tasks.Claim(id, service.QueueTiebaRetry); ok {

@@ -669,7 +669,7 @@ func readLocalVersion() string {
 			}
 		}
 	}
-	return "2.0.0-go"
+	return "2.0.0"
 }
 
 func strconvID(id int64) string { return strconv.FormatInt(id, 10) }

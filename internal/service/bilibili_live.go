@@ -135,7 +135,7 @@ func (s *LiveService) ensureLiveBuvid(ctx context.Context, task *model.SignTask,
 	if resp.JSON == nil {
 		return sign.Fail("BILIBILI_RESPONSE_INVALID", "获取直播 Cookie 失败：响应格式错误", 502)
 	}
-	if code := sign.ValueInt(resp.JSON["code"]); code == -101 {
+	if code := liveJSONCode(resp); code == -101 {
 		return sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔哩哔哩登录状态已经失效", 422)
 	} else if code != 0 {
 		return sign.Fail("BILIBILI_LIVE_COOKIE_FAILED", firstText(resp.JSON["message"], "获取直播 Cookie 失败"), 502)
@@ -213,7 +213,7 @@ func (s *LiveService) discover(ctx context.Context, creds map[string]any) ([]liv
 		if resp.JSON == nil {
 			return nil, sign.Fail("BILIBILI_RESPONSE_INVALID", "获取粉丝牌列表失败：响应格式错误", 502)
 		}
-		code := sign.ValueInt(resp.JSON["code"])
+		code := liveJSONCode(resp)
 		if code == -101 {
 			return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔哩哔哩登录状态已经失效", 422)
 		}
@@ -335,7 +335,7 @@ func (s *LiveService) enterRoom(ctx context.Context, creds map[string]any, room 
 	if resp.JSON == nil {
 		return nil, sign.Fail("BILIBILI_RESPONSE_INVALID", "进入直播间失败：响应格式错误", 502)
 	}
-	code := sign.ValueInt(resp.JSON["code"])
+	code := liveJSONCode(resp)
 	if code == -101 {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔哩哔哩登录状态已经失效", 422)
 	}
@@ -418,7 +418,7 @@ func (s *LiveService) heartbeat(ctx context.Context, creds map[string]any, room 
 	if resp.JSON == nil {
 		return nil, sign.Fail("BILIBILI_RESPONSE_INVALID", "心跳失败：响应格式错误", 502)
 	}
-	code := sign.ValueInt(resp.JSON["code"])
+	code := liveJSONCode(resp)
 	if code == -101 {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔哩哔哩登录状态已经失效", 422)
 	}
@@ -456,6 +456,19 @@ func liveUpstreamUnavailable(resp *sign.Response) bool {
 	return resp.Status == 0 || resp.Status == 429 || resp.Status >= 500
 }
 
+// liveJSONCode 把缺失 code 视为失败。PHP 版 assertApiSuccess 缺 code 时
+// 默认 -1，Go 的 ValueInt(nil) 会得到 0，不能直接沿用。
+func liveJSONCode(resp *sign.Response) int {
+	if resp == nil || resp.JSON == nil {
+		return -1
+	}
+	raw, ok := resp.JSON["code"]
+	if !ok || raw == nil {
+		return -1
+	}
+	return sign.ValueInt(raw)
+}
+
 type liveRoomInfo struct {
 	ParentArea int64
 	AreaID     int64
@@ -478,7 +491,7 @@ func (s *LiveService) roomInfo(ctx context.Context, creds map[string]any, roomID
 	if resp.JSON == nil {
 		return liveRoomInfo{}, sign.Fail("BILIBILI_RESPONSE_INVALID", "读取直播间信息失败：响应格式错误", 502)
 	}
-	code := sign.ValueInt(resp.JSON["code"])
+	code := liveJSONCode(resp)
 	if code == -101 {
 		return liveRoomInfo{}, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔哩哔哩登录状态已经失效", 422)
 	}
@@ -534,7 +547,7 @@ func liveActionResponse(resp *sign.Response, err error, action string) error {
 	if resp.JSON == nil {
 		return sign.Fail("BILIBILI_RESPONSE_INVALID", action+"：响应格式错误", 502)
 	}
-	code := sign.ValueInt(resp.JSON["code"])
+	code := liveJSONCode(resp)
 	if code == -101 {
 		return sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔哩哔哩登录状态已经失效", 422)
 	}
@@ -558,25 +571,25 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 	started := time.Now()
 	var ownerStatus string
 	if err := s.store.Read.Get(&ownerStatus, `SELECT status FROM TF_users WHERE id = ?`, task.UserID); err != nil || ownerStatus != "active" {
-		s.finish(task, nil, 0, "failed", 0, 0, 1, "USER_DISABLED", "任务所属用户已停用")
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "USER_DISABLED", "任务所属用户已停用")
 		return
 	}
 	acc, err := s.accounts.findOwned(task.UserID, task.AccountID)
 	if err != nil {
-		s.finish(task, nil, 0, "failed", 0, 0, 1, "PLUGIN_ACCOUNT_DISABLED", err.Error())
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "PLUGIN_ACCOUNT_DISABLED", err.Error())
 		return
 	}
 	if acc.Status != "active" && acc.Status != "pending_verification" {
-		s.finish(task, nil, 0, "failed", 0, 0, 1, "PLUGIN_ACCOUNT_DISABLED", "插件账号当前不可执行")
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "PLUGIN_ACCOUNT_DISABLED", "插件账号当前不可执行")
 		return
 	}
 	creds, err := s.accounts.DecryptedCredential(acc)
 	if err != nil {
-		s.finish(task, nil, 0, "failed", 0, 0, 1, "PLUGIN_CREDENTIAL_MISSING", err.Error())
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "PLUGIN_CREDENTIAL_MISSING", err.Error())
 		return
 	}
 	if err := s.ensureLiveBuvid(ctx, task, creds); err != nil {
-		s.finish(task, nil, 0, "failed", 0, 0, 1, errorCode(err), err.Error())
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, errorCode(err), err.Error())
 		return
 	}
 	settings := unmarshalMap(acc.SettingsJSON)
@@ -600,7 +613,7 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 		medals, discoverErr = s.discover(discoverCtx, creds)
 		return discoverErr
 	}); err != nil {
-		s.finish(task, nil, 0, "failed", 0, 0, 1, errorCode(err), err.Error())
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, errorCode(err), err.Error())
 		return
 	}
 	skipLevel20 := true
@@ -617,14 +630,14 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 		medals = filtered
 	}
 	if len(medals) == 0 {
-		s.finish(task, nil, 0, "succeeded", 0, 0, 0, "", "没有符合条件的粉丝牌，已跳过本次挂机")
+		s.finish(task, nil, 0, "succeeded", 0, 0, 0, 0, "", "没有符合条件的粉丝牌，已跳过本次挂机")
 		return
 	}
 
 	runID, err := s.startRun(task, workerID, started)
 	if err != nil {
 		s.logger.Error("create live run failed", slog.String("error", err.Error()))
-		s.finish(task, nil, 0, "failed", 0, 0, 1, "LIVE_RUN_CREATE_FAILED", "创建直播执行记录失败")
+		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "LIVE_RUN_CREATE_FAILED", "创建直播执行记录失败")
 		return
 	}
 
@@ -657,7 +670,7 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 			maxRooms, mustJSON(settings), database.Ts(sessionExpires), now, now, now,
 			task.AccountID, now)
 		if err != nil {
-			s.finish(task, nil, runID, "failed", 0, 0, 1, "LIVE_SESSION_FAILED", "创建挂机会话失败")
+			s.finish(task, nil, runID, "failed", 0, 0, 0, 1, "LIVE_SESSION_FAILED", "创建挂机会话失败")
 			return
 		}
 		if affected, _ := res.RowsAffected(); affected == 0 {
@@ -686,6 +699,8 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 			selected++
 		case "skipped":
 			skippedRooms++
+		case "failed":
+			// 失败房间不占本轮名额，后续仍会重新尝试。
 		default:
 			selected++
 		}
@@ -995,7 +1010,7 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 	s.updateSession(sessionID, map[string]any{
 		"status": sessionStatus, "summary_json": mustJSON(finalSummary), "finished_at": database.Now(),
 	})
-	s.finish(task, &sessionID, runID, status, successCount, skippedRooms, failedCount, code, message, finalSummary)
+	s.finish(task, &sessionID, runID, status, successCount, 0, skippedRooms, failedCount, code, message, finalSummary)
 }
 
 // ---------- 直播辅助 ----------
@@ -1024,7 +1039,8 @@ func (s *LiveService) expireStaleSessions() {
 		WHERE status IN ('running','discovering') AND (
 		  expires_at <= ? OR (
 		    updated_at < ? AND NOT EXISTS (
-		      SELECT 1 FROM TF_sign_tasks t WHERE t.id=TF_bilibili_live_sessions.task_id AND t.status='running'
+		      SELECT 1 FROM TF_sign_tasks t
+		      WHERE t.id=TF_bilibili_live_sessions.task_id AND t.status IN ('running','retrying','pending')
 		    )
 		  )
 		)`, now, now, now, cutoff)
@@ -1223,7 +1239,7 @@ func (s *LiveService) updateSession(id int64, fields map[string]any) {
 	_, _ = s.store.Write.Exec(`UPDATE TF_bilibili_live_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
 }
 
-func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64, status string, success, already, failed int,
+func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64, status string, success, already, skipped, failed int,
 	code, message string, summaries ...map[string]any) {
 	finished := database.Now()
 	runStatus := "succeeded"
@@ -1242,7 +1258,7 @@ func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64
 	if status != "succeeded" {
 		recordStatus = "failed"
 	}
-	total := success + already + failed
+	total := success + already + skipped + failed
 	var errCode, errMsg any
 	if status != "succeeded" {
 		errCode = firstNonEmpty(code, "BILIBILI_LIVE_FAILED")
@@ -1252,11 +1268,11 @@ func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64
 	if len(summaries) > 0 && summaries[0] != nil {
 		summaryJSON = mustJSON(summaries[0])
 	}
-	res, err := tx.Exec(`UPDATE TF_sign_tasks SET status=?, total_count=?, success_count=?, already_count=?, failed_count=?,
-		last_error_code=?, last_error_message=?, summary_json=COALESCE(?, summary_json),
+	res, err := tx.Exec(`UPDATE TF_sign_tasks SET status=?, total_count=?, success_count=?, already_count=?,
+		skipped_count=?, failed_count=?, last_error_code=?, last_error_message=?, summary_json=COALESCE(?, summary_json),
 		locked_at=NULL, locked_by=NULL, finished_at=?, updated_at=?
 		WHERE id=? AND status='running' AND locked_by=?`,
-		runStatus, total, success, already, failed, errCode, errMsg, summaryJSON, finished, finished, task.ID, deref(task.LockedBy))
+		runStatus, total, success, already, skipped, failed, errCode, errMsg, summaryJSON, finished, finished, task.ID, deref(task.LockedBy))
 	if err != nil {
 		return
 	}
@@ -1271,9 +1287,9 @@ func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64
 		finished, errCode, errMsg, status != "succeeded" && isCredentialFailureCode(code), finished, task.AccountID)
 	if runID > 0 {
 		_, _ = tx.Exec(`UPDATE TF_sign_runs SET status=?, total_count=?, success_count=?, already_count=?,
-			failed_count=?, error_code=?, error_message=?, summary_json=?, finished_at=? WHERE id=?`,
-			runStatus, total, success, already, failed, errCode, errMsg,
-			mustJSON(map[string]any{"succeeded": success, "failed": failed, "total": total}), finished, runID)
+			skipped_count=?, failed_count=?, error_code=?, error_message=?, summary_json=?, finished_at=? WHERE id=?`,
+			runStatus, total, success, already, skipped, failed, errCode, errMsg,
+			mustJSON(map[string]any{"succeeded": success, "skipped": skipped, "failed": failed, "total": total}), finished, runID)
 		recordKey := "live_fans_medal:summary"
 		_, _ = tx.Exec(`INSERT INTO TF_sign_records
 			(task_id, run_id, user_id, account_id, plugin_code, record_key, sequence_no, schema_version, action,
@@ -1281,7 +1297,7 @@ func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64
 			VALUES(?,?,?,?, 'bilibili', ?,0,1, 'live_fans_medal', 'live', '粉丝牌挂机', ?,?,?,?,?,?)`,
 			task.ID, runID, task.UserID, task.AccountID, recordKey, recordStatus,
 			nullableString(code), truncate(message, 500),
-			mustJSON(map[string]any{"succeeded": success, "failed": failed, "total": total}), finished, finished)
+			mustJSON(map[string]any{"succeeded": success, "skipped": skipped, "failed": failed, "total": total}), finished, finished)
 	}
 	_ = tx.Commit()
 

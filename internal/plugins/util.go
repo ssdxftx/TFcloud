@@ -39,11 +39,15 @@ func truncate(v string, max int) string {
 	return string(runes[:max])
 }
 
-func timeNowISO() string { return time.Now().Format(time.RFC3339) }
+func timeNowISO() string { return time.Now().In(chinaTimeZone()).Format(time.RFC3339) }
 
-func dateToday() string { return time.Now().Format("2006-01-02") }
+func chinaTimeZone() *time.Location { return time.FixedZone("CST", 8*3600) }
 
-func dateTodayCST() string { return time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02") }
+func nowCST() time.Time { return time.Now().In(chinaTimeZone()) }
+
+func dateToday() string { return nowCST().Format("2006-01-02") }
+
+func dateTodayCST() string { return dateToday() }
 
 func randHex(n int) string {
 	b := make([]byte, n)

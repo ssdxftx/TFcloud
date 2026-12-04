@@ -493,12 +493,9 @@ func (s *TaskService) dispatchAccount(acc *model.PluginAccount) bool {
 	return allCreated && len(actions) > 0
 }
 
-// RequeueFailedToday 每天 20 点后把当天贴吧因上游请求失败结束的任务
-// 放回补签队列；只补失败贴吧，不重新扫全量关注。
+// RequeueFailedToday 把当天贴吧因上游请求失败结束的任务放回补签队列；
+// 只补失败贴吧，不重新扫全量关注。由独立循环每 30 秒调用一次。
 func (s *TaskService) RequeueFailedToday(limit int) int {
-	if time.Now().Hour() < 20 {
-		return 0
-	}
 	if limit <= 0 {
 		limit = 200
 	}
@@ -552,6 +549,48 @@ func (s *TaskService) RequeueFailedToday(limit int) int {
 	return n
 }
 
+// RequeueFailedEvening 复刻上游 SignSchedulerService::requeueFailedToday：
+// 每天 20 点后，对当天普通重试已经耗尽且非凭据问题的失败任务追加 3 次机会。
+// 用 max_attempts=MaxAttempts 作为“尚未追加过”的判据，保证每个任务只补一次。
+func (s *TaskService) RequeueFailedEvening(limit int) int {
+	if time.Now().Hour() < 20 {
+		return 0
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows := []struct {
+		ID       int64 `db:"id"`
+		Attempts int   `db:"attempts"`
+	}{}
+	if err := s.store.Read.Select(&rows, `SELECT t.id, t.attempts FROM TF_sign_tasks t
+		JOIN TF_plugin_accounts a ON a.id=t.account_id
+		WHERE t.schedule_date=? AND t.status='failed'
+		  AND t.max_attempts=? AND t.attempts>=t.max_attempts
+		  AND (t.last_error_code IS NULL OR t.last_error_code NOT IN ('PLUGIN_CREDENTIAL_EXPIRED','PLUGIN_CREDENTIAL_INVALID'))
+		  AND a.status IN ('active','pending_verification') AND a.deleted_at IS NULL
+		ORDER BY t.id LIMIT ?`, time.Now().Format("2006-01-02"), MaxAttempts, limit); err != nil {
+		return 0
+	}
+	n := 0
+	for _, row := range rows {
+		now := database.Now()
+		res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status='pending', max_attempts=?,
+			available_at=?, finished_at=NULL, locked_at=NULL, locked_by=NULL, updated_at=?
+			WHERE id=? AND status='failed'`, row.Attempts+3, now, now, row.ID)
+		if err != nil {
+			continue
+		}
+		if affected, _ := res.RowsAffected(); affected == 1 {
+			n++
+		}
+	}
+	return n
+}
+
 // ---------- 执行 ----------
 
 // Claim 以单条原子语句领取任务，消除 PHP 版「先查后改」的竞态。
@@ -582,7 +621,8 @@ func (s *TaskService) Claim(workerID, queue string) (*model.SignTask, bool) {
 			_, _ = s.store.Write.Exec(`UPDATE TF_bilibili_live_sessions SET status='expired', finished_at=?, updated_at=?
 				WHERE status IN ('running','discovering') AND (expires_at <= ? OR (
 				  updated_at < ? AND NOT EXISTS (
-				    SELECT 1 FROM TF_sign_tasks t WHERE t.id=TF_bilibili_live_sessions.task_id AND t.status='running'
+				    SELECT 1 FROM TF_sign_tasks t
+				    WHERE t.id=TF_bilibili_live_sessions.task_id AND t.status IN ('running','retrying','pending')
 				  )
 				))`, now, now, now, cutoff)
 			accountGuard = ` AND NOT EXISTS (
