@@ -162,6 +162,7 @@ type Client struct {
 	deviceInfo string
 	deviceID   string
 	smid       string
+	model      DeviceModel
 	netType    string
 	sourceID   string
 
@@ -336,6 +337,7 @@ func (c *Client) SetDeviceIdentity(identity DeviceIdentity) { c.applyDeviceIdent
 
 func (c *Client) applyDeviceIdentity(identity DeviceIdentity) {
 	if model := identity.Profile; model.Model != "" {
+		c.model = model
 		if identity.UserAgent == "" {
 			identity.UserAgent = UserAgentFor(model)
 		}
@@ -350,9 +352,17 @@ func (c *Client) applyDeviceIdentity(identity DeviceIdentity) {
 		c.smid = identity.SMID
 	}
 	if c.deviceID != "" {
-		info := ClientInfoFor(identity.Profile, c.deviceID)
-		c.clientInfo = info
-		c.deviceInfo = info
+		profile := identity.Profile
+		if profile.Model == "" {
+			profile = c.model
+		}
+		// 注册回调可能只带回 deviceId；此时沿用已选机型，避免把
+		// x-yun-client-info 覆盖成空机型。
+		if profile.Model != "" {
+			info := ClientInfoFor(profile, c.deviceID)
+			c.clientInfo = info
+			c.deviceInfo = info
+		}
 		SeedDeviceCookies(c.jar, "https://m.mcloud.139.com/", c.deviceID, c.smid)
 	}
 }
@@ -415,6 +425,9 @@ func (c *Client) SMID() string { return c.smid }
 
 // UserAgent 返回当前 UA。
 func (c *Client) UserAgent() string { return c.userAgent }
+
+// Model 返回当前设备机型身份。
+func (c *Client) Model() DeviceModel { return c.model }
 
 // SourceID 返回当前活动来源 ID。
 func (c *Client) SourceID() string { return c.sourceID }

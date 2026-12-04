@@ -213,6 +213,46 @@ func TestClaimCloudFailsBeforeStateRead(t *testing.T) {
 	}
 }
 
+func TestClaimCloudProceedsWhenWarmUpFails(t *testing.T) {
+	var infoCalls, claims int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/portal/"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("portal unavailable"))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			if atomic.AddInt32(&infoCalls, 1) == 1 {
+				_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"total":100,"toReceive":10,"receiveList":[{"recordId":111,"cloudNum":10,"cloudType":0}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"total":110,"toReceive":0,"receiveList":[]}}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/receiveV3"):
+			atomic.AddInt32(&claims, 1)
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"receive":10,"total":110}}`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client := testClient(t, Endpoints{
+		MobileMarket: server.URL + "/ycloud",
+		Portal:       server.URL + "/portal/mobilecloud/index.html",
+		Journaling:   server.URL + "/ycloud/visitlog/journaling",
+	})
+	client.SetJWTToken(testJWT(time.Now().Add(time.Hour), "d"))
+
+	claim, err := client.ClaimCloud(context.Background())
+	if err != nil {
+		t.Fatalf("预热失败不应阻断领取: %v", err)
+	}
+	if got := atomic.LoadInt32(&claims); got != 1 {
+		t.Fatalf("应继续领取一次，实际 %d 次", got)
+	}
+	if claim.Claimed != 1 || claim.Received != 10 || claim.Total != 110 {
+		t.Fatalf("领取结果不对: %+v", claim)
+	}
+}
+
 func TestPrepareReceiveJournalsOnce(t *testing.T) {
 	var keywords []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

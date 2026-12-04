@@ -444,6 +444,7 @@ func (s *AccountService) MergeRuntimeCredentials(accountID int64, patch map[stri
 		"access_token": true, "refresh_token": true, "access_token_expires_at": true,
 		"token": true, "token_updated_at": true, "app_token": true, "login_token": true,
 		"user_id": true, "device_id": true, "display_name": true,
+		"live_buvid": true, "buvid3": true, "buvid4": true,
 		// 移动云盘：authorization 与 JWT 都会在服务端被刷新，需要回写。
 		"authorization": true, "jwt_token": true, "jwt_token_expires_at": true, "smid": true,
 	}

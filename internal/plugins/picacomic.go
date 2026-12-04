@@ -126,7 +126,8 @@ func (c *picaClient) apiRequest(ctx context.Context, method, relative string, bo
 		if body != nil {
 			opts.JSONBody = body
 		} else {
-			opts.RawBody = []byte(`{}`)
+			// 上游 punch-in 发送空 body，不是 JSON 对象。
+			opts.RawBody = []byte{}
 		}
 	}
 	resp, err := c.http.Do(ctx, method, picaBaseURL+relative, opts)
@@ -144,8 +145,9 @@ func (c *picaClient) apiRequest(ctx context.Context, method, relative string, bo
 	if resp.JSON == nil {
 		return nil, sign.Fail("PICACOMIC_RESPONSE_INVALID", "哔咔返回格式错误", 502)
 	}
-	success := sign.ValueInt(resp.JSON["code"]) == 200 &&
-		(sign.ValueInt(resp.JSON["error"]) == 0 || resp.JSON["error"] == nil) &&
+	errorValue, hasError := resp.JSON["error"]
+	success := sign.ValueInt(resp.JSON["code"]) == 200 && hasError && errorValue != nil &&
+		sign.ValueInt(errorValue) == 0 &&
 		firstText(resp.JSON["message"]) == "success"
 	if !success {
 		message := firstText(resp.JSON["message"], resp.JSON["detail"], "请求失败")
@@ -208,7 +210,7 @@ func (c *picaClient) authenticate(ctx context.Context) (map[string]any, error) {
 func (c *picaClient) profile(ctx context.Context, token string) (map[string]any, error) {
 	data, err := c.apiRequest(ctx, "GET", "users/profile", nil, token, false)
 	if err != nil {
-		if e, ok := err.(*sign.Error); ok && e.Code == "PICACOMIC_UNAUTHORIZED" {
+		if e, ok := err.(*sign.Error); ok && (e.Code == "PICACOMIC_UNAUTHORIZED" || e.Code == "PICACOMIC_API_ERROR") {
 			return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "哔咔登录状态已经失效", 422)
 		}
 		return nil, err
@@ -225,7 +227,17 @@ func (c *picaClient) accountIdentifier(session map[string]any) string {
 	if id := strings.TrimSpace(sign.ValueString(profile["_id"])); id != "" {
 		return id
 	}
-	return strings.TrimSpace(sign.ValueString(c.creds["user_id"]))
+	if id := strings.TrimSpace(sign.ValueString(c.creds["user_id"])); id != "" {
+		return id
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(sign.ValueString(c.creds["username"])))))
+	return hex.EncodeToString(sum[:])[:24]
+}
+
+// picaStrictTrue 对齐 PHP 的 `=== true`：只有真正的布尔 true 才表示已完成。
+func picaStrictTrue(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
 }
 
 func (c *picaClient) dailySign(ctx context.Context) (sign.Record, error) {
@@ -241,7 +253,7 @@ func (c *picaClient) dailySign(ctx context.Context) (sign.Record, error) {
 		}
 	}
 	userID := c.accountIdentifier(session)
-	if sign.ValueBool(profile["isPunched"]) {
+	if picaStrictTrue(profile["isPunched"]) {
 		return picaRecord("already_done", userID, profile, 0, "哔咔今日已签到"), nil
 	}
 	beforeExp := sign.ValueInt(profile["exp"])
@@ -249,14 +261,16 @@ func (c *picaClient) dailySign(ctx context.Context) (sign.Record, error) {
 		beforeExp = 0
 	}
 
-	if _, err := c.apiRequest(ctx, "POST", "users/punch-in", map[string]any{}, token, false); err != nil {
+	punch, err := c.apiRequest(ctx, "POST", "users/punch-in", map[string]any{}, token, false)
+	if err != nil {
 		return sign.Record{}, err
 	}
+	punchStatus := strings.ToLower(strings.TrimSpace(sign.ValueString(sign.Map(punch["res"])["status"])))
 	after, err := c.profile(ctx, token)
 	if err != nil {
 		return sign.Record{}, err
 	}
-	if !sign.ValueBool(after["isPunched"]) {
+	if !picaStrictTrue(after["isPunched"]) && punchStatus != "ok" && punchStatus != "success" {
 		return sign.Record{}, sign.Fail("PICACOMIC_SIGN_FAILED", "哔咔签到失败", 502)
 	}
 	experience := sign.ValueInt(after["exp"]) - beforeExp
@@ -273,8 +287,8 @@ func picaRecord(status, userID string, profile map[string]any, experience int, m
 		Code: "0", Message: message,
 		Rewards: map[string]any{"experience": experience},
 		Metrics: map[string]any{
-			"level":      sign.ValueInt(profile["level"]),
-			"experience": sign.ValueInt(profile["exp"]),
+			"level":      maxInt(0, sign.ValueInt(profile["level"])),
+			"experience": maxInt(0, sign.ValueInt(profile["exp"])),
 		},
 	}
 }

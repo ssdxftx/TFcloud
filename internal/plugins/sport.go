@@ -163,19 +163,29 @@ func (c *sportClient) authenticate(ctx context.Context) (map[string]any, error) 
 	appToken := strings.TrimSpace(sign.ValueString(c.creds["app_token"]))
 	userID := strings.TrimSpace(sign.ValueString(c.creds["user_id"]))
 	if appToken != "" && userID != "" {
-		if profile, err := c.checkAppToken(ctx, appToken, userID); err == nil && profile != nil {
+		profile, err := c.checkAppToken(ctx, appToken, userID)
+		if err != nil {
+			return nil, err
+		}
+		if profile != nil {
 			return c.setSession(appToken, userID, deviceID, firstText(profile["nickname"]))
 		}
 	}
 
 	if loginToken := strings.TrimSpace(sign.ValueString(c.creds["login_token"])); loginToken != "" && userID != "" {
-		if token, err := c.grantAppToken(ctx, loginToken); err == nil && token != "" {
+		token, err := c.grantAppToken(ctx, loginToken)
+		if err != nil {
+			return nil, err
+		}
+		if token != "" {
 			c.creds["app_token"] = token
+			c.creds["token_updated_at"] = timeNowISO()
 			c.changed = true
 			return c.setSession(token, userID, deviceID, "")
 		}
 	}
 
+	_, hadAccessToken := c.creds["access_token"]
 	accessToken := strings.TrimSpace(sign.ValueString(c.creds["access_token"]))
 	if accessToken == "" {
 		accessToken, err = c.loginAccessToken(ctx, username, sign.ValueString(c.creds["password"]))
@@ -184,13 +194,19 @@ func (c *sportClient) authenticate(ctx context.Context) (map[string]any, error) 
 		}
 	}
 	tokens, err := c.grantLoginTokens(ctx, accessToken, deviceID, strings.HasPrefix(username, "+86"))
-	if err != nil || tokens == nil {
+	if err != nil {
+		return nil, err
+	}
+	if tokens == nil && hadAccessToken {
 		if accessToken, err = c.loginAccessToken(ctx, username, sign.ValueString(c.creds["password"])); err != nil {
 			return nil, err
 		}
-		if tokens, err = c.grantLoginTokens(ctx, accessToken, deviceID, strings.HasPrefix(username, "+86")); err != nil || tokens == nil {
-			return nil, sign.Fail("SPORT_LOGIN_FAILED", "Zepp Life 登录令牌获取失败", 502)
+		if tokens, err = c.grantLoginTokens(ctx, accessToken, deviceID, strings.HasPrefix(username, "+86")); err != nil {
+			return nil, err
 		}
+	}
+	if tokens == nil {
+		return nil, sign.Fail("SPORT_LOGIN_FAILED", "Zepp Life 登录令牌获取失败", 502)
 	}
 	c.creds["access_token"] = accessToken
 	c.creds["login_token"] = tokens["login_token"]
@@ -252,13 +268,13 @@ func (c *sportClient) loginAccessToken(ctx context.Context, username, password s
 		return "", sign.Fail("SPORT_LOGIN_FAILED", "Zepp Life 登录服务返回异常状态", 502)
 	}
 	if m := regexp.MustCompile(`(?:[?&#])access=([^&]+)`).FindStringSubmatch(location); len(m) == 2 {
-		if decoded, err := url.QueryUnescape(m[1]); err == nil && decoded != "" {
+		if decoded, err := url.PathUnescape(m[1]); err == nil && decoded != "" {
 			return decoded, nil
 		}
 	}
 	msg := "账号或密码不正确"
 	if m := regexp.MustCompile(`(?:[?&#])error=([^&]+)`).FindStringSubmatch(location); len(m) == 2 {
-		if decoded, err := url.QueryUnescape(m[1]); err == nil && decoded != "" {
+		if decoded, err := url.PathUnescape(m[1]); err == nil && decoded != "" {
 			msg = decoded
 		}
 	}
@@ -357,7 +373,11 @@ func (c *sportClient) checkAppToken(ctx context.Context, appToken, userID string
 	if resp.Status != 200 || sign.ValueString(resp.JSON["message"]) != "success" {
 		return nil, nil
 	}
-	return sign.Map(resp.JSON["data"]), nil
+	profile := sign.Map(resp.JSON["data"])
+	if profile == nil {
+		profile = map[string]any{}
+	}
+	return profile, nil
 }
 
 func (c *sportClient) updateSteps(ctx context.Context, steps int) (sign.Record, error) {

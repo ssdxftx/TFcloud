@@ -40,6 +40,10 @@ func caiyunHarness(t *testing.T, handler http.Handler) *Caiyun {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		caiyunAuthorizationCache = sync.Map{}
+		caiyunRefreshLocks = sync.Map{}
+	})
 	ep := caiyun.Endpoints{
 		DeviceProfile: server.URL + "/deviceprofile",
 		SpecToken:     server.URL + "/specToken",
@@ -255,12 +259,15 @@ func TestCaiyunExecuteRiskControl(t *testing.T) {
 
 func TestCaiyunValidateAccountRegistersDevice(t *testing.T) {
 	var deviceCalls int32
+	var clientInfo, deviceInfo string
 	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/deviceprofile"):
 			atomic.AddInt32(&deviceCalls, 1)
 			_, _ = w.Write([]byte(`{"code":1100,"detail":{"deviceId":"live-device"}}`))
 		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			clientInfo = r.Header.Get("X-Yun-Client-Info")
+			deviceInfo = r.Header.Get("X-DeviceInfo")
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"total":321,"toReceive":2,"nextMonthGet":9}}`))
 		default:
 			t.Errorf("未预期请求: %s", r.URL.Path)
@@ -290,6 +297,14 @@ func TestCaiyunValidateAccountRegistersDevice(t *testing.T) {
 	}
 	if patch["smid"] == "" || patch["smid"] == nil {
 		t.Fatalf("回写应包含 smid: %v", patch)
+	}
+	for _, want := range []string{"realme", "RMX5060", "android 15"} {
+		if !strings.Contains(clientInfo, want) {
+			t.Fatalf("设备注册后 clientInfo 丢失机型字段 %q: %s", want, clientInfo)
+		}
+	}
+	if deviceInfo != clientInfo {
+		t.Fatalf("x-DeviceInfo 应与 clientInfo 同源: %q != %q", deviceInfo, clientInfo)
 	}
 }
 
@@ -403,12 +418,54 @@ func TestCaiyunRefreshesAuthorization(t *testing.T) {
 	}
 }
 
+func TestCaiyunRefreshLoginChannelUnavailableIsNotCredentialExpired(t *testing.T) {
+	var specCalls int32
+	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/specToken"):
+			switch atomic.AddInt32(&specCalls, 1) {
+			case 1:
+				_, _ = w.Write([]byte(`{"success":false,"code":"05050006"}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"success":true,"code":"0000","data":{"token":"sso-refresh"}}`))
+			default:
+				_, _ = w.Write([]byte(`{"success":false,"code":"1010000500"}`))
+			}
+		case strings.HasSuffix(r.URL.Path, "/refresh"):
+			payload, _ := json.Marshal(map[string]any{
+				"success": true,
+				"data":    map[string]any{"token": "fresh-token"},
+			})
+			encrypted, err := caiyunAppRefreshEncrypt(payload)
+			if err != nil {
+				t.Errorf("构造刷新响应失败: %v", err)
+			}
+			_, _ = w.Write([]byte(`"` + encrypted + `"`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+
+	creds := caiyunCreds(t, nil)
+	delete(creds, "jwt_token")
+	_, err := plugin.Execute(context.Background(), &sign.Context{Action: "daily_sign", Credentials: creds})
+	apiErr, ok := err.(*sign.Error)
+	if !ok || apiErr.Code != "CAIYUN_CHANNEL_UNAVAILABLE" {
+		t.Fatalf("刷新后通道不可用应返回 CAIYUN_CHANNEL_UNAVAILABLE，得到 %#v", err)
+	}
+	if got := atomic.LoadInt32(&specCalls); got != 3 {
+		t.Fatalf("应经历初始出票、刷新校验、二次登录三次出票，实际 %d 次", got)
+	}
+}
+
 func TestCaiyunBusinessErrorMapping(t *testing.T) {
 	cases := []struct {
 		code, message, wantCode string
 	}{
-		{"4006", "登录态失效", "PLUGIN_CREDENTIAL_EXPIRED"},
-		{"90001", "未登录", "PLUGIN_CREDENTIAL_EXPIRED"},
+		{"05050006", "登录态失效", "PLUGIN_CREDENTIAL_EXPIRED"},
+		{"1010010015", "登录态失效", "PLUGIN_CREDENTIAL_EXPIRED"},
+		{"4006", "登录态失效", "CAIYUN_UPSTREAM_REJECTED"},
+		{"90001", "未登录", "CAIYUN_UPSTREAM_REJECTED"},
 		{"1001", "系统繁忙", "CAIYUN_UPSTREAM_REJECTED"},
 		{"5000", "请完成滑块验证", "CAIYUN_RISK_CONTROL"},
 	}
@@ -544,6 +601,152 @@ func TestCaiyunExecuteConfirmedByRecheck(t *testing.T) {
 	record := result.Records[0]
 	if record.Status != "succeeded" || record.Rewards["cloud_total"] != 105 || record.Rewards["cloud_gained"] != 5 {
 		t.Fatalf("回读确认后的记录不对: %+v", record)
+	}
+}
+
+// TestCaiyunRefreshesAuthorizationBeforeExpiry 覆盖到期前 72 小时的主动轮换：
+// 硬过期后 refreshToken 会被拒绝，必须提前换链。
+func TestCaiyunRefreshesAuthorizationBeforeExpiry(t *testing.T) {
+	var refreshCalls, specCalls int32
+	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/refresh"):
+			atomic.AddInt32(&refreshCalls, 1)
+			payload, _ := json.Marshal(map[string]any{
+				"success": true,
+				"data":    map[string]any{"token": "fresh-token"},
+			})
+			encrypted, err := caiyunAppRefreshEncrypt(payload)
+			if err != nil {
+				t.Errorf("构造刷新响应失败: %v", err)
+			}
+			_, _ = w.Write([]byte(`"` + encrypted + `"`))
+		case strings.HasSuffix(r.URL.Path, "/specToken"):
+			atomic.AddInt32(&specCalls, 1)
+			_, _ = w.Write([]byte(`{"success":true,"code":"0000","data":{"token":"sso-new"}}`))
+		case strings.HasSuffix(r.URL.Path, "/tyrzLogin"):
+			_, _ = w.Write([]byte(`{"code":0,"result":{"token":"` + caiyunTestJWT(time.Now().Add(time.Hour)) + `"}}`))
+		case strings.HasSuffix(r.URL.Path, "/timestamp"):
+			_, _ = w.Write([]byte(`{"code":0,"result":1700000000000}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"total":7}}`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+
+	authorization := "Basic " + base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(
+		"mobile|13800138000|tk|f|f|%d", time.Now().Add(24*time.Hour).UnixMilli())))
+	creds := map[string]any{
+		"authorization": authorization,
+		"device_id":     "BCFF2BBA6881DD8E4971803C63DDB5E4",
+	}
+	result, err := plugin.Execute(context.Background(), &sign.Context{
+		Action:      "daily_sign",
+		Credentials: creds,
+		Settings:    caiyunSignOnlyNoWarmUp(),
+	})
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if got := atomic.LoadInt32(&refreshCalls); got != 1 {
+		t.Fatalf("应提前刷新一次 authorization，实际 %d 次", got)
+	}
+	if got := atomic.LoadInt32(&specCalls); got != 2 {
+		t.Fatalf("刷新校验与重新登录各出票一次，实际 %d 次", got)
+	}
+	if result.Credentials["authorization"] == nil {
+		t.Fatal("刷新后的 authorization 未回写")
+	}
+}
+
+// TestCaiyunReloginsWhenJWTRejected 覆盖缓存 JWT 仍有效但上游返回 90001：
+// 不能把账号判成凭据过期，必须先重新登录再重试读签到状态。
+func TestCaiyunReloginsWhenJWTRejected(t *testing.T) {
+	var infoCalls, specCalls int32
+	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			if atomic.AddInt32(&infoCalls, 1) == 1 {
+				_, _ = w.Write([]byte(`{"code":90001,"success":false,"message":"未登录"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"total":7}}`))
+		case strings.HasSuffix(r.URL.Path, "/specToken"):
+			atomic.AddInt32(&specCalls, 1)
+			_, _ = w.Write([]byte(`{"success":true,"code":"0000","data":{"token":"sso-new"}}`))
+		case strings.HasSuffix(r.URL.Path, "/tyrzLogin"):
+			_, _ = w.Write([]byte(`{"code":0,"result":{"token":"` + caiyunTestJWT(time.Now().Add(time.Hour)) + `"}}`))
+		case strings.HasSuffix(r.URL.Path, "/timestamp"):
+			_, _ = w.Write([]byte(`{"code":0,"result":1700000000000}`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+
+	creds := caiyunCreds(t, nil)
+	if _, err := plugin.Execute(context.Background(), &sign.Context{
+		Action:      "daily_sign",
+		Credentials: creds,
+		Settings:    caiyunSignOnlyNoWarmUp(),
+	}); err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if got := atomic.LoadInt32(&infoCalls); got != 2 {
+		t.Fatalf("90001 后应重新登录并重读一次，实际读 %d 次", got)
+	}
+	if got := atomic.LoadInt32(&specCalls); got != 1 {
+		t.Fatalf("应重新出票一次，实际 %d 次", got)
+	}
+}
+
+// TestCaiyunFallbackDeviceIDPersists 覆盖设备注册失败后的降级身份：
+// 降级 ID 必须回写，下一次运行不能重新随机。
+func TestCaiyunFallbackDeviceIDPersists(t *testing.T) {
+	var deviceCalls int32
+	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/deviceprofile"):
+			atomic.AddInt32(&deviceCalls, 1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"total":7}}`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+	creds := map[string]any{
+		"authorization": caiyunTestAuthorization("13800138000", "tk"),
+		"jwt_token":     caiyunTestJWT(time.Now().Add(time.Hour)),
+	}
+	result, err := plugin.Execute(context.Background(), &sign.Context{
+		Action:      "daily_sign",
+		Credentials: creds,
+		Settings:    caiyunSignOnlyNoWarmUp(),
+	})
+	if err != nil {
+		t.Fatalf("首次执行失败: %v", err)
+	}
+	deviceID, _ := result.Credentials["device_id"].(string)
+	if strings.TrimSpace(deviceID) == "" {
+		t.Fatalf("设备注册失败后应回写降级 device_id: %v", result.Credentials)
+	}
+	merged := map[string]any{}
+	for k, v := range creds {
+		merged[k] = v
+	}
+	for k, v := range result.Credentials {
+		merged[k] = v
+	}
+	if _, err := plugin.Execute(context.Background(), &sign.Context{
+		Action:      "daily_sign",
+		Credentials: merged,
+		Settings:    caiyunSignOnlyNoWarmUp(),
+	}); err != nil {
+		t.Fatalf("第二次执行失败: %v", err)
+	}
+	if got := atomic.LoadInt32(&deviceCalls); got != 1 {
+		t.Fatalf("已有降级 device_id 时不应重复注册，实际注册 %d 次", got)
 	}
 }
 
@@ -772,6 +975,54 @@ func TestCaiyunClaimsCloudAfterSignIn(t *testing.T) {
 	}
 	if got, _ := result.Summary["claimed"].(int); got != 15 {
 		t.Fatalf("执行摘要应带领取数量: %v", result.Summary["claimed"])
+	}
+}
+
+func TestCaiyunSkipsClaimWhenDeviceRegistrationFails(t *testing.T) {
+	var infoCalls, claims int32
+	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/deviceprofile"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":500,"msg":"deviceprofile unavailable"}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			if atomic.AddInt32(&infoCalls, 1) == 1 {
+				_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":false,"total":100,"toReceive":10,"receiveList":[{"recordId":111,"cloudNum":10,"cloudType":0}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"signInPoints":10,"total":110,"toReceive":10,"receiveList":[{"recordId":111,"cloudNum":10,"cloudType":0}]}}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/startSignIn"):
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"signInPoints":10,"total":110,"toReceive":10}}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/receiveV3"):
+			atomic.AddInt32(&claims, 1)
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"receive":10,"total":120}}`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+
+	creds := caiyunCreds(t, nil)
+	delete(creds, "device_id")
+	result, err := plugin.Execute(context.Background(), &sign.Context{
+		Action:      "daily_sign",
+		Credentials: creds,
+		Settings:    map[string]any{"caiyun_delay_ms": 0, "caiyun_tasks": false, "caiyun_warmup": false},
+	})
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if result.Status != "succeeded" {
+		t.Fatalf("签到成功不应被领取跳过改写: %+v", result)
+	}
+	if got := atomic.LoadInt32(&claims); got != 0 {
+		t.Fatalf("设备注册失败时不能发 receiveV3，实际 %d 次", got)
+	}
+	record := result.Records[0]
+	if !strings.Contains(record.Message, "设备指纹未注册，跳过云朵领取") {
+		t.Fatalf("应提示跳过领取: %s", record.Message)
+	}
+	if record.Metrics["claim_skipped"] != "device_unregistered" {
+		t.Fatalf("指标应记录跳过原因: %v", record.Metrics)
 	}
 }
 

@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"golang.org/x/text/encoding/simplifiedchinese"
+	"html"
+	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"tfcloud/internal/sign"
 )
@@ -25,10 +29,12 @@ const (
 )
 
 var (
-	cloud189CaptchaPattern = regexp.MustCompile(`name=['"]captchaToken['"][^>]*value=['"]([^'"]+)['"]`)
-	cloud189LtPattern      = regexp.MustCompile(`\blt\s*=\s*["']([^"']+)["']`)
-	cloud189ParamPattern   = regexp.MustCompile(`\bparamId\s*=\s*["']([^"']+)["']`)
-	cloud189ReqPattern     = regexp.MustCompile(`\breqId\s*=\s*["']([^"']+)["']`)
+	cloud189CaptchaPattern   = regexp.MustCompile(`(?i)name=['"]captchaToken['"][^>]*value=['"]([^'"]+)['"]`)
+	cloud189LtPattern        = regexp.MustCompile(`(?i)\blt\s*=\s*["']([^"']+)["']`)
+	cloud189ParamPattern     = regexp.MustCompile(`(?i)\bparamId\s*=\s*["']([^"']+)["']`)
+	cloud189ReqPattern       = regexp.MustCompile(`(?i)\breqId\s*=\s*["']([^"']+)["']`)
+	cloud189AutoLoginPattern = regexp.MustCompile(`(?i)href\s*=\s*['"]([^'"]*autoLogin[^'"]*)['"]`)
+	cloud189RSAKeyPattern    = regexp.MustCompile(`(?i)id=["']j_rsaKey["'][^>]*value=["']([^"']+)["']`)
 )
 
 type Cloud189 struct{ http *sign.HTTP }
@@ -56,24 +62,26 @@ func (p *Cloud189) ValidateAccount(creds map[string]any) (*sign.Profile, error) 
 }
 
 func (p *Cloud189) ValidateAccountWithRefresh(creds map[string]any) (*sign.Profile, map[string]any, error) {
-	c := &cloud189Client{http: p.http, creds: cloneMap(creds)}
+	c := newCloud189Client(p.http, creds)
 	session, err := c.authenticate(context.Background())
 	if err != nil {
 		return nil, nil, err
 	}
+	loginName := c.maskedLoginName(session)
 	profile := &sign.Profile{
 		ExternalID:  c.accountIdentifier(),
-		DisplayName: "天翼云盘",
+		DisplayName: loginName,
 		Extra: map[string]any{
-			"login_name": c.maskedLoginName(session),
-			"provider":   "天翼云盘",
+			"login_name":        loginName,
+			"provider":          "天翼云盘",
+			"login_verified_by": "session",
 		},
 	}
 	return profile, c.refreshed(), nil
 }
 
 func (p *Cloud189) Execute(ctx context.Context, c *sign.Context) (*sign.Result, error) {
-	client := &cloud189Client{http: p.http, creds: cloneMap(c.Credentials)}
+	client := newCloud189Client(p.http, c.Credentials)
 	rec, err := client.dailySign(ctx)
 	if err != nil {
 		return nil, err
@@ -99,10 +107,59 @@ type cloud189Client struct {
 	changed bool
 }
 
+// cloud189CookieJar 复刻 PHP 客户端的全局 Cookie 表：189 域内签发的
+// host-only Cookie 也要能被 open.e.189.cn / m.cloud.189.cn 读取。
+type cloud189CookieJar struct{ jar http.CookieJar }
+
+func (j *cloud189CookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if j == nil || j.jar == nil || u == nil {
+		return
+	}
+	if cloud189Host(u.Hostname()) {
+		rewritten := make([]*http.Cookie, 0, len(cookies))
+		for _, cookie := range cookies {
+			if cookie == nil {
+				continue
+			}
+			copy := *cookie
+			if copy.Domain == "" {
+				copy.Domain = ".189.cn"
+			}
+			rewritten = append(rewritten, &copy)
+		}
+		j.jar.SetCookies(u, rewritten)
+		return
+	}
+	j.jar.SetCookies(u, cookies)
+}
+
+func (j *cloud189CookieJar) Cookies(u *url.URL) []*http.Cookie {
+	if j == nil || j.jar == nil {
+		return nil
+	}
+	return j.jar.Cookies(u)
+}
+
+func cloud189Host(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	return host == "189.cn" || strings.HasSuffix(host, ".189.cn")
+}
+
+func newCloud189Client(h *sign.HTTP, creds map[string]any) *cloud189Client {
+	client := *h.Client
+	if jar, err := cookiejar.New(nil); err == nil {
+		client.Jar = &cloud189CookieJar{jar: jar}
+	}
+	return &cloud189Client{http: &sign.HTTP{Client: &client}, creds: cloneMap(creds)}
+}
+
 func (c *cloud189Client) refreshed() map[string]any {
 	if !c.changed {
 		return nil
 	}
+	// _lt / _reqId 是登录页一次性参数，不写入账号凭据。
+	delete(c.creds, "_lt")
+	delete(c.creds, "_reqId")
 	return c.creds
 }
 
@@ -144,15 +201,27 @@ func (c *cloud189Client) authenticate(ctx context.Context) (map[string]any, erro
 	accessToken := strings.TrimSpace(sign.ValueString(c.creds["access_token"]))
 	expiresAt := int64(sign.ValueInt(c.creds["access_token_expires_at"]))
 	if accessToken != "" && expiresAt > time.Now().Unix()+60 {
-		if session, err := c.getSession(ctx, map[string]string{"accessToken": accessToken}, false); err == nil && session != nil {
+		session, err := c.getSession(ctx, map[string]string{"accessToken": accessToken}, false)
+		if err != nil {
+			return nil, err
+		}
+		if session != nil {
 			c.session = session
 			return session, nil
 		}
 	}
 
 	if refreshToken := strings.TrimSpace(sign.ValueString(c.creds["refresh_token"])); refreshToken != "" {
-		if refreshed, err := c.refreshToken(ctx, refreshToken); err == nil && refreshed != nil {
-			if session, err := c.getSession(ctx, map[string]string{"accessToken": sign.ValueString(refreshed["access_token"])}, false); err == nil && session != nil {
+		refreshed, err := c.refreshToken(ctx, refreshToken)
+		if err != nil {
+			return nil, err
+		}
+		if refreshed != nil {
+			session, err := c.getSession(ctx, map[string]string{"accessToken": sign.ValueString(refreshed["access_token"])}, false)
+			if err != nil {
+				return nil, err
+			}
+			if session != nil {
 				c.rememberTokens(sign.ValueString(refreshed["access_token"]), sign.ValueString(refreshed["refresh_token"]), sign.ValueInt(refreshed["expires_in"]))
 				c.session = session
 				return session, nil
@@ -179,6 +248,29 @@ func (c *cloud189Client) authenticate(ctx context.Context) (map[string]any, erro
 }
 
 func (c *cloud189Client) passwordLogin(ctx context.Context, username, password string) (string, error) {
+	redirectURL, err := c.passwordLoginForPC(ctx, username, password)
+	if err == nil {
+		return redirectURL, nil
+	}
+	if !cloud189PCFallback(err) {
+		return "", err
+	}
+	return c.passwordLoginForMobile(ctx, username, password)
+}
+
+func cloud189PCFallback(err error) bool {
+	e, ok := err.(*sign.Error)
+	if !ok {
+		return false
+	}
+	switch e.Code {
+	case "CLOUD189_LOGIN_FORM_CHANGED", "CLOUD189_ENCRYPT_CONFIG_INVALID", "CLOUD189_LOGIN_FAILED":
+		return true
+	}
+	return false
+}
+
+func (c *cloud189Client) passwordLoginForPC(ctx context.Context, username, password string) (string, error) {
 	form, err := c.getLoginForm(ctx)
 	if err != nil {
 		return "", err
@@ -198,7 +290,7 @@ func (c *cloud189Client) passwordLogin(ctx context.Context, username, password s
 	}
 	pubKey := sign.ValueString(encrypt["pubKey"])
 	prefix := sign.ValueString(encrypt["pre"])
-	if pubKey == "" {
+	if _, ok := encrypt["pre"]; !ok || pubKey == "" {
 		return "", sign.Fail("CLOUD189_ENCRYPT_CONFIG_INVALID", "天翼云盘登录公钥获取失败", 502)
 	}
 	encUser, err := rsaEncryptHex(pubKey, username)
@@ -238,7 +330,129 @@ func (c *cloud189Client) passwordLogin(ctx context.Context, username, password s
 	if resp.JSON == nil {
 		return "", sign.Fail("CLOUD189_LOGIN_FAILED", "天翼云盘登录返回格式错误", 502)
 	}
-	if sign.ValueInt(resp.JSON["result"]) != 0 || sign.ValueString(resp.JSON["toUrl"]) == "" {
+	result, hasResult := resp.JSON["result"]
+	if !hasResult || result == nil || sign.ValueInt(result) != 0 || sign.ValueString(resp.JSON["toUrl"]) == "" {
+		message := firstText(resp.JSON["msg"], "登录失败")
+		if strings.Contains(message, "验证码") || strings.Contains(message, "设备锁") || strings.Contains(message, "安全验证") {
+			return "", sign.Fail("CLOUD189_INTERACTION_REQUIRED", "天翼云盘要求人工验证，请先在网页端完成验证或关闭设备锁", 409)
+		}
+		return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "天翼云盘账号或密码不正确："+message, 422)
+	}
+	return sign.ValueString(resp.JSON["toUrl"]), nil
+}
+
+func (c *cloud189Client) passwordLoginForMobile(ctx context.Context, username, password string) (string, error) {
+	entry, err := c.http.Get(ctx, "https://m.cloud.189.cn/udb/udb_login.jsp", sign.RequestOptions{
+		Query: url.Values{
+			"pageId":      {"1"},
+			"pageKey":     {"default"},
+			"clientType":  {"wap"},
+			"redirectURL": {"https://m.cloud.189.cn/zhuanti/2021/shakeLottery/index.html"},
+		},
+		Headers: c.webHeaders(),
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := assertCloud189Available(entry); err != nil {
+		return "", err
+	}
+	match := cloud189AutoLoginPattern.FindStringSubmatch(string(entry.Body))
+	if len(match) < 2 {
+		return "", sign.Fail("CLOUD189_LOGIN_FORM_CHANGED", "天翼云盘动态登录入口获取失败", 502)
+	}
+	autoLoginURL := html.UnescapeString(match[1])
+	if !strings.HasPrefix(autoLoginURL, "http") {
+		autoLoginURL = "https://m.cloud.189.cn/" + strings.TrimLeft(autoLoginURL, "/")
+	}
+	redirect, err := c.http.Get(ctx, autoLoginURL, sign.RequestOptions{Headers: c.webHeaders()})
+	if err != nil {
+		return "", err
+	}
+	if err := assertCloud189Available(redirect); err != nil {
+		return "", err
+	}
+	effectiveURL := redirect.EffectiveURL
+	if effectiveURL == "" {
+		effectiveURL = autoLoginURL
+	}
+	parsed, err := url.Parse(effectiveURL)
+	if err != nil || len(parsed.Query()) == 0 {
+		return "", sign.Fail("CLOUD189_LOGIN_FORM_CHANGED", "天翼云盘动态登录参数获取失败", 502)
+	}
+	params := parsed.Query()
+
+	confResp, err := c.http.PostForm(ctx, cloud189AuthURL+"/api/logbox/oauth2/wap/appConf.do", sign.RequestOptions{
+		Query:   params,
+		Headers: c.authHeaders(),
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := assertCloud189Available(confResp); err != nil {
+		return "", err
+	}
+	conf := sign.Map(confResp.JSON["data"])
+	if confResp.JSON == nil || sign.ValueString(confResp.JSON["result"]) != "0" || conf == nil {
+		return "", sign.Fail("CLOUD189_LOGIN_FORM_CHANGED", "天翼云盘动态登录配置获取失败", 502)
+	}
+	for _, key := range []string{"lt", "returnUrl", "paramId"} {
+		if sign.ValueString(conf[key]) == "" {
+			return "", sign.Fail("CLOUD189_LOGIN_FORM_CHANGED", "天翼云盘动态登录配置不完整", 502)
+		}
+	}
+
+	loginPath := regexp.MustCompile(`/index\.html$`).ReplaceAllString(parsed.Path, "/login.html")
+	loginURL := parsed.Scheme + "://" + parsed.Host + loginPath
+	if parsed.RawQuery != "" {
+		loginURL += "?" + parsed.RawQuery
+	}
+	loginPage, err := c.http.Get(ctx, loginURL, sign.RequestOptions{Headers: c.authHeaders()})
+	if err != nil {
+		return "", err
+	}
+	if err := assertCloud189Available(loginPage); err != nil {
+		return "", err
+	}
+	keyMatch := cloud189RSAKeyPattern.FindStringSubmatch(string(loginPage.Body))
+	if len(keyMatch) < 2 {
+		return "", sign.Fail("CLOUD189_LOGIN_FORM_CHANGED", "天翼云盘动态登录公钥获取失败", 502)
+	}
+	pubKey := html.UnescapeString(keyMatch[1])
+	encUser, err := rsaEncryptHex(pubKey, username)
+	if err != nil {
+		return "", sign.Fail("CLOUD189_LOGIN_ENCRYPT_FAILED", "天翼云盘登录信息加密失败", 500)
+	}
+	encPass, err := rsaEncryptHex(pubKey, password)
+	if err != nil {
+		return "", sign.Fail("CLOUD189_LOGIN_ENCRYPT_FAILED", "天翼云盘登录信息加密失败", 500)
+	}
+
+	headers := c.authHeaders()
+	headers["Referer"] = cloud189AuthURL
+	headers["lt"] = sign.ValueString(conf["lt"])
+	resp, err := c.http.PostForm(ctx, cloud189AuthURL+"/api/logbox/oauth2/loginSubmit.do", sign.RequestOptions{
+		Form: url.Values{
+			"appKey":       {"cloud"},
+			"accountType":  {firstText(conf["accountType"], "02")},
+			"userName":     {"{RSA}" + encUser},
+			"password":     {"{RSA}" + encPass},
+			"validateCode": {""},
+			"captchaToken": {""},
+			"returnUrl":    {sign.ValueString(conf["returnUrl"])},
+			"mailSuffix":   {"@189.cn"},
+			"paramId":      {sign.ValueString(conf["paramId"])},
+		},
+		Headers: headers,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := assertCloud189Available(resp); err != nil {
+		return "", err
+	}
+	result, hasResult := resp.JSON["result"]
+	if resp.JSON == nil || !hasResult || result == nil || sign.ValueString(result) != "0" || sign.ValueString(resp.JSON["toUrl"]) == "" {
 		message := firstText(resp.JSON["msg"], "登录失败")
 		if strings.Contains(message, "验证码") || strings.Contains(message, "设备锁") || strings.Contains(message, "安全验证") {
 			return "", sign.Fail("CLOUD189_INTERACTION_REQUIRED", "天翼云盘要求人工验证，请先在网页端完成验证或关闭设备锁", 409)
@@ -264,17 +478,17 @@ func (c *cloud189Client) getLoginForm(ctx context.Context) (url.Values, error) {
 	if err := assertCloud189Available(resp); err != nil {
 		return nil, err
 	}
-	html := decodeGBK(resp.Body)
-	captcha := cloud189CaptchaPattern.FindStringSubmatch(html)
-	lt := cloud189LtPattern.FindStringSubmatch(html)
-	param := cloud189ParamPattern.FindStringSubmatch(html)
-	req := cloud189ReqPattern.FindStringSubmatch(html)
+	page := decodeGBK(resp.Body)
+	captcha := cloud189CaptchaPattern.FindStringSubmatch(page)
+	lt := cloud189LtPattern.FindStringSubmatch(page)
+	param := cloud189ParamPattern.FindStringSubmatch(page)
+	req := cloud189ReqPattern.FindStringSubmatch(page)
 	if len(captcha) < 2 || len(lt) < 2 || len(param) < 2 || len(req) < 2 {
 		return nil, sign.Fail("CLOUD189_LOGIN_FORM_CHANGED", "天翼云盘登录页面结构已经变化", 502)
 	}
-	c.creds["_lt"] = lt[1]
-	c.creds["_reqId"] = req[1]
-	return url.Values{"captchaToken": {captcha[1]}, "paramId": {param[1]}}, nil
+	c.creds["_lt"] = html.UnescapeString(lt[1])
+	c.creds["_reqId"] = html.UnescapeString(req[1])
+	return url.Values{"captchaToken": {html.UnescapeString(captcha[1])}, "paramId": {html.UnescapeString(param[1])}}, nil
 }
 
 func (c *cloud189Client) getSession(ctx context.Context, credential map[string]string, required bool) (map[string]any, error) {
@@ -289,8 +503,9 @@ func (c *cloud189Client) getSession(ctx context.Context, credential map[string]s
 		query.Set(k, v)
 	}
 	resp, err := c.http.PostForm(ctx, cloud189APIURL+"/getSessionForPC.action", sign.RequestOptions{
-		Query:   query,
-		Headers: c.apiHeaders(),
+		Query:      query,
+		Headers:    c.apiHeaders(),
+		NoRedirect: true,
 	})
 	if err != nil {
 		return nil, err
@@ -298,8 +513,9 @@ func (c *cloud189Client) getSession(ctx context.Context, credential map[string]s
 	if err := assertCloud189Available(resp); err != nil {
 		return nil, err
 	}
-	valid := resp.JSON != nil &&
-		sign.ValueInt(resp.JSON["res_code"]) == 0 &&
+	resCode, hasResCode := resp.JSON["res_code"]
+	valid := resp.JSON != nil && hasResCode && resCode != nil &&
+		sign.ValueInt(resCode) == 0 &&
 		sign.ValueString(resp.JSON["sessionKey"]) != "" &&
 		sign.ValueString(resp.JSON["accessToken"]) != ""
 	if !valid {
@@ -319,7 +535,8 @@ func (c *cloud189Client) refreshToken(ctx context.Context, refreshToken string) 
 			"grantType":    {"refresh_token"},
 			"format":       {"json"},
 		},
-		Headers: c.authHeaders(),
+		Headers:    c.authHeaders(),
+		NoRedirect: true,
 	})
 	if err != nil {
 		return nil, err
@@ -330,9 +547,12 @@ func (c *cloud189Client) refreshToken(ctx context.Context, refreshToken string) 
 	if resp.JSON == nil || sign.ValueString(resp.JSON["accessToken"]) == "" || sign.ValueString(resp.JSON["refreshToken"]) == "" {
 		return nil, nil
 	}
-	expiresIn := sign.ValueInt(resp.JSON["expiresIn"])
-	if expiresIn < 60 {
-		expiresIn = 6 * 24 * 60 * 60
+	expiresIn := 6 * 24 * 60 * 60
+	if raw, ok := resp.JSON["expiresIn"]; ok && raw != nil {
+		expiresIn = sign.ValueInt(raw)
+		if expiresIn < 60 {
+			expiresIn = 60
+		}
 	}
 	return map[string]any{
 		"access_token":  sign.ValueString(resp.JSON["accessToken"]),

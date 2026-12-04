@@ -24,7 +24,7 @@ const (
 	QueueTiebaRetry   = "tieba_retry"
 	QueueBilibiliLive = "bilibili_live"
 	MaxAttempts       = 24
-	MaxTiebaAttempts  = 96
+	MaxTiebaAttempts  = 65535
 )
 
 type TaskService struct {
@@ -330,8 +330,10 @@ func (s *TaskService) Retry(userID int64, taskNo string) (map[string]any, error)
 	}
 	now := database.Now()
 	res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status='pending', available_at=?, locked_at=NULL,
-		locked_by=NULL, finished_at=NULL, last_error_code=NULL, last_error_message=NULL, updated_at=?
-		WHERE id=? AND status IN ('failed','partial','cancelled')`, now, now, task.ID)
+		locked_by=NULL, finished_at=NULL,
+		last_error_code=CASE WHEN plugin_code='tieba' THEN last_error_code ELSE NULL END,
+		last_error_message=CASE WHEN plugin_code='tieba' THEN last_error_message ELSE NULL END,
+		updated_at=? WHERE id=? AND status IN ('failed','partial','cancelled')`, now, now, task.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -491,7 +493,8 @@ func (s *TaskService) dispatchAccount(acc *model.PluginAccount) bool {
 	return allCreated && len(actions) > 0
 }
 
-// RequeueFailedToday 每天 20 点后给当天失败的普通任务追加一次机会。
+// RequeueFailedToday 每天 20 点后把当天贴吧因上游请求失败结束的任务
+// 放回补签队列；只补失败贴吧，不重新扫全量关注。
 func (s *TaskService) RequeueFailedToday(limit int) int {
 	if time.Now().Hour() < 20 {
 		return 0
@@ -499,22 +502,46 @@ func (s *TaskService) RequeueFailedToday(limit int) int {
 	if limit <= 0 {
 		limit = 200
 	}
+	if limit > 500 {
+		limit = 500
+	}
 	rows := []model.SignTask{}
-	if err := s.store.Read.Select(&rows, `SELECT * FROM TF_sign_tasks
-		WHERE status='failed' AND attempts >= max_attempts AND max_attempts = ?
-		  AND schedule_date = ?
-		  AND (last_error_code IS NULL OR last_error_code NOT IN
-		    ('PLUGIN_CREDENTIAL_EXPIRED','PLUGIN_CREDENTIAL_INVALID','PLUGIN_CREDENTIAL_MISSING',
-		     'PLUGIN_ACCOUNT_DISABLED','PLUGIN_ACCOUNT_NOT_FOUND','PLUGIN_ACTION_UNSUPPORTED',
-		     'PLUGIN_ACTION_NOT_SUPPORTED','PLUGIN_NOT_FOUND','USER_DISABLED'))
-		ORDER BY id LIMIT ?`, MaxAttempts, time.Now().Format("2006-01-02"), limit); err != nil {
+	if err := s.store.Read.Select(&rows, `SELECT t.* FROM TF_sign_tasks t
+		JOIN TF_plugin_accounts a ON a.id=t.account_id
+		WHERE t.plugin_code='tieba' AND t.schedule_date=?
+		  AND t.status IN ('failed','partial')
+		  AND a.status IN ('active','pending_verification') AND a.deleted_at IS NULL
+		ORDER BY t.id LIMIT ?`, time.Now().Format("2006-01-02"), limit); err != nil {
 		return 0
 	}
 	n := 0
 	for i := range rows {
+		task := &rows[i]
+		var latestRunID int64
+		_ = s.store.Read.Get(&latestRunID, `SELECT COALESCE(MAX(id),0) FROM TF_sign_runs WHERE task_id=?`, task.ID)
+		ids := []string{}
+		if latestRunID > 0 {
+			_ = s.store.Read.Select(&ids, `SELECT DISTINCT target_id FROM TF_sign_records
+				WHERE run_id=? AND status='failed' AND result_code='UPSTREAM_REQUEST_FAILED' AND target_id IS NOT NULL`,
+				latestRunID)
+		}
+		wholeRunFailed := task.LastErrorCode != nil && *task.LastErrorCode == "UPSTREAM_REQUEST_FAILED"
+		if !wholeRunFailed && len(ids) == 0 {
+			continue
+		}
+		summary := unmarshalMap(task.SummaryJSON)
+		if len(ids) > 0 {
+			summary["request_failed_forum_ids"] = ids
+			summary["request_failed_date"] = time.Now().Format("2006-01-02")
+		}
 		now := database.Now()
-		res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status='pending', available_at=?, max_attempts=max_attempts+1,
-			finished_at=NULL, updated_at=? WHERE id=? AND status='failed'`, now, now, rows[i].ID)
+		maxAttempts := extendedAttemptLimit(task.Attempts, task.MaxAttempts)
+		res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status='retrying', max_attempts=?,
+			summary_json=?, last_error_code='UPSTREAM_REQUEST_FAILED',
+			last_error_message='第三方平台请求失败，已进入贴吧自动补签队列',
+			available_at=?, finished_at=NULL, locked_at=NULL, locked_by=NULL, updated_at=?
+			WHERE id=? AND status IN ('failed','partial')`,
+			maxAttempts, mustJSON(summary), now, now, task.ID)
 		if err != nil {
 			continue
 		}
@@ -547,14 +574,34 @@ func (s *TaskService) Claim(workerID, queue string) (*model.SignTask, bool) {
 		if queue != QueueDefault && queue != QueueBilibiliLive {
 			return nil, false
 		}
-		err = s.store.Write.Get(&id, `UPDATE TF_sign_tasks SET status='running', attempts=attempts+1,
+		accountGuard := ""
+		args := []any{now, workerID, now, now, queue, now}
+		if queue == QueueBilibiliLive {
+			// 先清掉过期/悬挂会话，再阻止同账号其它直播任务并发领取。
+			cutoff := database.Ts(time.Now().Add(-liveRecoverFallback))
+			_, _ = s.store.Write.Exec(`UPDATE TF_bilibili_live_sessions SET status='expired', finished_at=?, updated_at=?
+				WHERE status IN ('running','discovering') AND (expires_at <= ? OR (
+				  updated_at < ? AND NOT EXISTS (
+				    SELECT 1 FROM TF_sign_tasks t WHERE t.id=TF_bilibili_live_sessions.task_id AND t.status='running'
+				  )
+				))`, now, now, now, cutoff)
+			accountGuard = ` AND NOT EXISTS (
+				SELECT 1 FROM TF_bilibili_live_sessions s
+				WHERE s.account_id=TF_sign_tasks.account_id AND s.task_id<>TF_sign_tasks.id
+				  AND s.status IN ('running','discovering') AND s.expires_at > ?
+			)`
+			args = append(args, now)
+		}
+		query := `UPDATE TF_sign_tasks SET status='running', attempts=attempts+1,
 			locked_at=?, locked_by=?, started_at=COALESCE(started_at, ?), updated_at=?
 			WHERE id = (SELECT id FROM TF_sign_tasks
 				WHERE queue_name=?
 				  AND (available_at IS NULL OR available_at <= ?)
-				  AND (status='pending' OR (status='retrying' AND NOT (plugin_code='tieba' AND last_error_code='UPSTREAM_REQUEST_FAILED')))
+				  AND (status='pending' OR (status='retrying' AND NOT (plugin_code='tieba' AND last_error_code='UPSTREAM_REQUEST_FAILED')))` +
+			accountGuard + `
 				ORDER BY priority DESC, id LIMIT 1)
-			RETURNING id`, now, workerID, now, now, queue, now)
+			RETURNING id`
+		err = s.store.Write.Get(&id, query, args...)
 	}
 	if err != nil {
 		return nil, false
@@ -610,6 +657,19 @@ func (s *TaskService) ExecuteTask(ctx context.Context, task *model.SignTask, wor
 	if err != nil {
 		s.failTask(task, runID, err, started)
 		return
+	}
+	if refreshing, ok := plugin.(sign.RefreshingValidator); ok {
+		_, refreshed, err := refreshing.ValidateAccountWithRefresh(credentials)
+		if err != nil {
+			s.failTask(task, runID, err, started)
+			return
+		}
+		if len(refreshed) > 0 {
+			if err := s.accounts.MergeRuntimeCredentials(task.AccountID, refreshed); err != nil {
+				s.logger.Error("merge pre-execution credentials failed", slog.String("error", err.Error()))
+			}
+			credentials = mergeMaps(credentials, refreshed)
+		}
 	}
 	settingsMap := unmarshalMap(acc.SettingsJSON)
 	profile := unmarshalMap(acc.ProfileJSON)

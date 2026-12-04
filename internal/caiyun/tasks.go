@@ -63,6 +63,39 @@ var taskBuiltinSkipIDs = map[int]string{
 	1021: "邮件通知奖励由消息推送奖励模块处理",
 }
 
+// taskRealActionIDs 是上游 handleSpecialTask 会先执行上传/分享/AI/笔记等
+// 真实行为的任务。它们的 stepTypeSet 往往只含 sendcloud/click，单看步骤
+// 类型会被误判成纯点击任务，因此必须按任务 ID 排除。
+// 409 仍保留现有的 task/task2 点击路径，属于已知且单独记录的差异。
+var taskRealActionIDs = map[int]bool{
+	106: true, 107: true, 110: true, 113: true,
+	319: true, 431: true, 434: true, 522: true, 547: true,
+	585: true, 587: true, 588: true, 589: true,
+	604: true, 609: true, 614: true, 615: true, 616: true, 617: true, 618: true,
+	1003: true, 1005: true, 1017: true, 1028: true, 1055: true, 1057: true, 1075: true,
+	1080: true, 1081: true, 1082: true, 1083: true, 1084: true,
+}
+
+// taskRealActionNames 对应上游按任务名识别的 AI/相册类真实行为任务。
+var taskRealActionNames = []string{
+	"AI工作台", "智能消除", "AI相机", "拍照问AI",
+	"AI助手对话", "灵犀对话", "欢乐瞬间", "团圆照",
+}
+
+// RequiresRealAction 表示任务需要真实用户行为推进，纯协议点击无法完成。
+func (t SignInTask) RequiresRealAction() bool {
+	if taskRealActionIDs[t.ID] {
+		return true
+	}
+	name := strings.TrimSpace(t.Name)
+	for _, keyword := range taskRealActionNames {
+		if strings.Contains(name, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
 // SignInTask 是 taskListV3 返回的一项任务。
 type SignInTask struct {
 	ID          int                       `json:"id"`
@@ -199,9 +232,8 @@ func (c *Client) TaskList(ctx context.Context, market string) ([]SignInTask, err
 	if market != signInMarketMain && market != signInMarketMail {
 		return nil, fmt.Errorf("不支持的云朵中心渠道：%s", market)
 	}
-	if err := c.WarmUp(ctx); err != nil {
-		return nil, err
-	}
+	// 预热失败只影响活动页轨迹，不应阻断任务表读取。
+	_ = c.WarmUp(ctx)
 	resp, err := c.PostJSON(ctx, c.ep.MobileMarket+"/signin/task/taskListV3", c.taskHeaders(market), map[string]any{
 		"marketname":    market,
 		"client":        0,
@@ -235,6 +267,48 @@ func (c *Client) TaskList(ctx context.Context, market string) ([]SignInTask, err
 		envelope.Result[i].MarketName = market
 	}
 	return envelope.Result, nil
+}
+
+// legacyMarketURL 是旧版任务表所在的 PC 市场域名。它只在邮箱渠道 V3
+// 读取失败时作为回退，不能拿 m 域地址替换。
+var legacyMarketURL = "https://caiyun.feixin.10086.cn/market"
+
+// taskListLegacy 读取旧版任务表（GET /signin/task/taskList），返回按分组
+// 汇总的任务。上游只在邮箱渠道 V3 失败时使用它。
+func (c *Client) taskListLegacy(ctx context.Context, market string) ([]SignInTask, error) {
+	target := fmt.Sprintf("%s/signin/task/taskList?marketname=%s&clientVersion=%s",
+		legacyMarketURL, url.QueryEscape(market), url.QueryEscape(marketClientVer))
+	resp, err := c.Get(ctx, target, c.marketHeaders(), WithoutRetries(), WithTimeout(20*time.Second))
+	if err != nil {
+		return nil, fmt.Errorf("读取邮箱旧版任务表失败：%w", err)
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, fmt.Errorf("邮箱旧版任务表 HTTP %d", resp.Status)
+	}
+	var envelope struct {
+		Code    flexibleCode            `json:"code"`
+		Message string                  `json:"message"`
+		Msg     string                  `json:"msg"`
+		Success bool                    `json:"success"`
+		Result  map[string][]SignInTask `json:"result"`
+	}
+	if err := json.Unmarshal(resp.Body, &envelope); err != nil {
+		return nil, fmt.Errorf("解析邮箱旧版任务表失败：%w", err)
+	}
+	message := firstNonEmpty(envelope.Msg, envelope.Message)
+	if !flexibleSuccess(envelope.Code, envelope.Success, message) {
+		return nil, fmt.Errorf("邮箱旧版任务表返回失败：code=%s %s",
+			firstNonEmpty(string(envelope.Code), "missing"), firstNonEmpty(message, "上游未返回原因"))
+	}
+	out := make([]SignInTask, 0, 8)
+	for group, tasks := range envelope.Result {
+		for i := range tasks {
+			tasks[i].MarketName = market
+			tasks[i].Group = group
+			out = append(out, tasks[i])
+		}
+	}
+	return out, nil
 }
 
 // TaskListV2 读取旧版任务表的一个分组（/signin/task/taskListV2）。
@@ -272,6 +346,9 @@ func (c *Client) TaskListV2(ctx context.Context, group string) ([]SignInTask, er
 	if !flexibleSuccess(envelope.Code, envelope.Success, message) {
 		return nil, fmt.Errorf("任务分组 %s 返回失败：code=%s %s", group,
 			firstNonEmpty(string(envelope.Code), "missing"), firstNonEmpty(message, "上游未返回原因"))
+	}
+	if envelope.Result == nil {
+		return nil, fmt.Errorf("任务分组 %s 缺少 result 对象", group)
 	}
 	tasks := envelope.Result[group]
 	for i := range tasks {
@@ -393,7 +470,7 @@ func (c *Client) RunTaskTable(ctx context.Context, opts TaskOptions) (*TaskRun, 
 		return run, nil
 	}
 	if err := c.WarmUp(ctx); err != nil {
-		return run, err
+		run.Issues = append(run.Issues, "预热失败："+err.Error())
 	}
 	// 上游 registerTaskDevice：不注册会让部分任务点击被拒。失败只记提示，
 	// 因为历史上这条注册失败也不阻断整轮。
@@ -449,6 +526,7 @@ type taskItem struct {
 	Task   SignInTask
 	Market string
 	Group  string
+	Legacy bool
 }
 
 // fetchAllTasks 按上游 fetchAllTaskItems 的顺序汇总任务表：
@@ -475,8 +553,17 @@ func (c *Client) fetchAllTasks(ctx context.Context, run *TaskRun) ([]taskItem, e
 		tasks, err := c.TaskList(ctx, market)
 		if err != nil {
 			if market == signInMarketMail {
-				// 邮箱渠道缺失不影响主渠道，记一条说明继续。
+				// 邮箱渠道 V3 失败时回退旧版 taskList；再失败才跳过。
 				run.Issues = append(run.Issues, "邮箱任务表读取失败："+err.Error())
+				legacy, legacyErr := c.taskListLegacy(ctx, market)
+				if legacyErr != nil {
+					run.Issues = append(run.Issues, "邮箱旧版任务表回退失败："+legacyErr.Error())
+					continue
+				}
+				for _, task := range legacy {
+					task.MarketName = market
+					items = append(items, taskItem{Task: task, Market: market, Group: task.Group, Legacy: true})
+				}
 				continue
 			}
 			// 主渠道 V3 整体不可用：回退 V2 五组，任一失败即整轮失败。
@@ -528,6 +615,18 @@ func (c *Client) claimTaskRewards(ctx context.Context, items []taskItem, run *Ta
 			run.Issues = append(run.Issues, task.Label()+" 领奖失败："+err.Error())
 			continue
 		}
+		// receiveTask 的 code=0 只代表请求被受理；必须回读任务表确认待领位消失。
+		current, readErr := c.findTaskIn(ctx, item, task.ID)
+		if readErr != nil {
+			run.Issues = append(run.Issues, task.Label()+" 领奖后回读失败："+readErr.Error())
+			run.Pending = append(run.Pending, task.Label())
+			continue
+		}
+		if current != nil && current.Claimable() {
+			run.Issues = append(run.Issues, task.Label()+" 领奖后仍可领取")
+			run.Pending = append(run.Pending, task.Label())
+			continue
+		}
 		run.Claimed++
 		_ = sleepContext(ctx, 300*time.Millisecond)
 	}
@@ -542,6 +641,11 @@ func (c *Client) advanceTask(ctx context.Context, item taskItem, run *TaskRun, d
 	if reason, skip := taskBuiltinSkipIDs[task.ID]; skip {
 		// 上游内置跳过：这类任务由独立模块推进，通用点击会污染计数。
 		_ = reason
+		run.Skipped++
+		return
+	}
+	if task.RequiresRealAction() {
+		// 上传/分享/AI/笔记类任务必须先完成真实行为，通用点击既无效也会污染计数。
 		run.Skipped++
 		return
 	}
@@ -609,9 +713,12 @@ func (c *Client) advanceTask(ctx context.Context, item taskItem, run *TaskRun, d
 func (c *Client) findTaskIn(ctx context.Context, item taskItem, id int) (*SignInTask, error) {
 	var tasks []SignInTask
 	var err error
-	if item.Group != "" {
+	switch {
+	case item.Legacy:
+		tasks, err = c.taskListLegacy(ctx, item.Market)
+	case item.Group != "":
 		tasks, err = c.TaskListV2(ctx, item.Group)
-	} else {
+	default:
 		tasks, err = c.TaskList(ctx, item.Market)
 	}
 	if err != nil {

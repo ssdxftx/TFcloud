@@ -5,11 +5,11 @@ import (
 	"testing"
 )
 
-func TestIqiyiScoreSignCredentialExpired(t *testing.T) {
+func TestIqiyiScoreSignA00401StaysOrdinaryFailure(t *testing.T) {
 	c := &iqiyiClient{http: newStaticHTTP(`{"code":"A00401"}`), p00001: "cookie", p00003: "42"}
 	rec := c.scoreSign(context.Background(), 1)
-	if rec.Status != "failed" || rec.Code != "PLUGIN_CREDENTIAL_EXPIRED" {
-		t.Fatalf("A00401 应识别为凭据过期，实际 status=%s code=%s", rec.Status, rec.Code)
+	if rec.Status != "failed" || rec.Code != "A00401" {
+		t.Fatalf("积分签到 A00401 应与源项目一致记为普通失败，实际 status=%s code=%s", rec.Status, rec.Code)
 	}
 }
 

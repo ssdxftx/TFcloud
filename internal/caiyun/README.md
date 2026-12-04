@@ -41,7 +41,9 @@ authorization ──querySpecToken──> 一次性 SSO 票据 ──tyrzLogin�
    且「回包 receive/total 与余额变化一致」才算到账；对不上一律只记「待确认」。
 5. **任务表只做纯协议子集。** 任务的 `stepTypeSet` 里出现 click/sendcloud/finish 以外的步骤
    （上传、AI、邮箱回调…）说明必须真实用户行为推进，整条跳过并计入 `Skipped`，
-   不发通用点击——既无效，也会污染上游计数。白名单之外还有三个特例，都与上游一致：
+   不发通用点击——既无效，也会污染上游计数。上游 `handleSpecialTask` 按 ID/名称识别的
+   上传、分享、AI、笔记类任务也会跳过：它们的步骤类型可能只有 click/sendcloud，
+   但纯点击无法完成。白名单之外还有三个特例，都与上游一致：
    `105` 只发 `wechatbinding`（用户手动绑定公众号后靠它收单）、`478` 首格发
    `randomCloudTask`、`1021` 内置跳过（由消息推送奖励模块推进，只领不点）。
 6. **任务表读全量再动手。** 先读两个渠道的 V3，主渠道再合并 `beiyong1` 临时组

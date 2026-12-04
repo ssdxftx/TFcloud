@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +18,7 @@ import (
 	"tfcloud/internal/config"
 	"tfcloud/internal/database"
 	"tfcloud/internal/model"
+	"tfcloud/internal/plugins"
 	"tfcloud/internal/sign"
 )
 
@@ -68,6 +72,36 @@ func insertTestTask(t *testing.T, store *database.Store, userID, accountID int64
 	}
 	id, _ := res.LastInsertId()
 	return id
+}
+
+func TestClaimBilibiliLiveBlocksSameAccountConcurrentSession(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	runningID := insertTestTask(t, store, userID, accountID, "live-running", QueueBilibiliLive)
+	pendingID := insertTestTask(t, store, userID, accountID, "live-pending", QueueBilibiliLive)
+	now := database.Now()
+	if _, err := store.Write.Exec(`UPDATE TF_sign_tasks SET status='running', locked_by='old-worker' WHERE id=?`, runningID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`INSERT INTO TF_bilibili_live_sessions
+		(session_no, task_id, run_id, user_id, account_id, status, target_heartbeat_count, max_failures, max_rooms,
+		 settings_json, expires_at, started_at, created_at, updated_at)
+		VALUES('s1', ?, 1, ?, ?, 'running', 70, 5, 5, '{}', ?, ?, ?, ?)`,
+		runningID, userID, accountID, database.Ts(time.Now().Add(time.Hour)), now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	svc := &TaskService{store: store}
+	if task, ok := svc.Claim("worker-live", QueueBilibiliLive); ok {
+		t.Fatalf("同账号已有直播会话时不应领取新任务，实际领取 %v", task.ID)
+	}
+	if _, err := store.Write.Exec(`UPDATE TF_bilibili_live_sessions SET status='expired' WHERE session_no='s1'`); err != nil {
+		t.Fatal(err)
+	}
+	task, ok := svc.Claim("worker-live", QueueBilibiliLive)
+	if !ok || task.ID != pendingID {
+		t.Fatalf("会话结束后应能领取等待任务，实际 ok=%v task=%v", ok, task)
+	}
 }
 
 func TestClaimRoutesByQueue(t *testing.T) {
@@ -373,21 +407,23 @@ func TestPublicSiteIncludesCounts(t *testing.T) {
 
 func TestLiveOutcome(t *testing.T) {
 	cases := []struct {
-		completed, partial, failed int
-		status                     string
-		success, failedCount       int
+		completed, partial, failed, skipped int
+		status                              string
+		success, failedCount                int
 	}{
-		{3, 0, 0, "succeeded", 3, 0},
-		{2, 1, 0, "partial", 2, 1},
-		{2, 0, 1, "partial", 2, 1},
-		{0, 2, 1, "partial", 0, 3},
-		{0, 0, 2, "failed", 0, 2},
+		{3, 0, 0, 0, "succeeded", 3, 0},
+		{2, 1, 0, 0, "partial", 2, 1},
+		{2, 0, 1, 0, "partial", 2, 1},
+		{0, 2, 1, 0, "failed", 0, 3},
+		{0, 0, 2, 0, "failed", 0, 2},
+		{0, 0, 1, 2, "partial", 0, 1},
+		{0, 0, 0, 2, "succeeded", 0, 0},
 	}
 	for _, tc := range cases {
-		status, success, failed := liveOutcome(tc.completed, tc.partial, tc.failed)
+		status, success, failed := liveOutcome(tc.completed, tc.partial, tc.failed, tc.skipped)
 		if status != tc.status || success != tc.success || failed != tc.failedCount {
-			t.Fatalf("liveOutcome(%d,%d,%d) = (%s,%d,%d)，期望 (%s,%d,%d)",
-				tc.completed, tc.partial, tc.failed, status, success, failed, tc.status, tc.success, tc.failedCount)
+			t.Fatalf("liveOutcome(%d,%d,%d,%d) = (%s,%d,%d)，期望 (%s,%d,%d)",
+				tc.completed, tc.partial, tc.failed, tc.skipped, status, success, failed, tc.status, tc.success, tc.failedCount)
 		}
 	}
 }
@@ -405,8 +441,8 @@ func TestLiveSettingsAndDuration(t *testing.T) {
 	if got := liveTargetHeartbeats(map[string]any{"live_target_heartbeats": "42"}); got != 42 {
 		t.Fatalf("应兼容旧 live_target_heartbeats，实际 %d", got)
 	}
-	if got := liveMaxRooms(settings); got != 7 {
-		t.Fatalf("直播房间数错误: %d", got)
+	if got := liveMaxRooms(settings); got != 5 {
+		t.Fatalf("直播房间数应按源项目封顶 5，实际 %d", got)
 	}
 	if got := liveMaxFailures(settings); got != 3 {
 		t.Fatalf("失败阈值错误: %d", got)
@@ -419,6 +455,29 @@ func TestLiveSettingsAndDuration(t *testing.T) {
 	}
 	if got := liveSessionDuration(1, 1); got != liveMinDuration {
 		t.Fatalf("会话时长应有下限 %s，实际 %s", liveMinDuration, got)
+	}
+}
+
+func TestLiveRetryRetriesTransientButNotCredentialFailure(t *testing.T) {
+	svc := &LiveService{}
+	attempts := 0
+	err := svc.withRetry(context.Background(), 3, func() error {
+		attempts++
+		if attempts < 3 {
+			return sign.Fail("UPSTREAM_REQUEST_FAILED", "temporary", 502)
+		}
+		return nil
+	})
+	if err != nil || attempts != 3 {
+		t.Fatalf("瞬时失败应重试到成功: err=%v attempts=%d", err, attempts)
+	}
+	attempts = 0
+	err = svc.withRetry(context.Background(), 5, func() error {
+		attempts++
+		return sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "expired", 422)
+	})
+	if err == nil || attempts != 1 {
+		t.Fatalf("凭据失效不应重试: err=%v attempts=%d", err, attempts)
 	}
 }
 
@@ -602,7 +661,7 @@ func TestCreatePersistsRefreshedCredentials(t *testing.T) {
 	}
 }
 
-func TestRetryClearsPreviousResultFields(t *testing.T) {
+func TestRetryPreservesTiebaRetryScope(t *testing.T) {
 	store := newTestStore(t)
 	userID := insertTestUser(t, store)
 	accountID := insertTestAccount(t, store, userID)
@@ -629,8 +688,11 @@ func TestRetryClearsPreviousResultFields(t *testing.T) {
 		FROM TF_sign_tasks WHERE task_no='retry-task'`); err != nil {
 		t.Fatal(err)
 	}
-	if row.Status != "pending" || row.FinishedAt != nil || row.ErrorCode != nil || row.ErrorMsg != nil {
-		t.Fatalf("重试应清理上一次结果字段: %#v", row)
+	if row.Status != "pending" || row.FinishedAt != nil {
+		t.Fatalf("重试应回到待执行并清空完成时间: %#v", row)
+	}
+	if row.ErrorCode == nil || *row.ErrorCode != "UPSTREAM_REQUEST_FAILED" || row.ErrorMsg == nil {
+		t.Fatalf("贴吧手动重试应保留上次上游失败码，以便只补失败贴吧: %#v", row)
 	}
 }
 
@@ -804,5 +866,150 @@ func TestPublicSiteReportsMailEnabled(t *testing.T) {
 	}
 	if today, _ := site["today"].(string); today == "" {
 		t.Fatal("PublicSite 应输出 today")
+	}
+}
+
+func TestLiveDeviceUsesPureUUID(t *testing.T) {
+	device, uuid := liveDevice(map[string]any{"live_buvid": "buvid-test"})
+	var decoded []string
+	if err := json.Unmarshal([]byte(device), &decoded); err != nil {
+		t.Fatalf("device 不是合法 JSON: %v", err)
+	}
+	if len(decoded) != 2 || decoded[0] != "buvid-test" || decoded[1] != uuid {
+		t.Fatalf("device 内容错误: %s / uuid=%s", device, uuid)
+	}
+	if strings.Contains(uuid, "[") || strings.Contains(uuid, `"`) || len(uuid) != 36 {
+		t.Fatalf("uuid 应为纯 UUID，实际 %q", uuid)
+	}
+	if uuid[14] != '4' {
+		t.Fatalf("uuid 应为 v4，实际 %q", uuid)
+	}
+}
+
+func TestLiveRuntimeCookies(t *testing.T) {
+	resp := &sign.Response{Header: http.Header{
+		"Set-Cookie": {
+			"LIVE_BUVID=A1B2C3; Path=/; Domain=live.bilibili.com",
+			"buvid3=xyz; Path=/",
+			"buvid4=abc; Path=/",
+		},
+	}}
+	patch := liveRuntimeCookies(resp)
+	if patch["live_buvid"] != "A1B2C3" || patch["buvid3"] != "xyz" || patch["buvid4"] != "abc" {
+		t.Fatalf("Cookie 解析错误: %#v", patch)
+	}
+}
+
+func TestLiveRoomIDFromLink(t *testing.T) {
+	cases := map[string]int{
+		"https://live.bilibili.com/12345":           12345,
+		"https://live.bilibili.com/12345?from=room": 12345,
+		"https://space.bilibili.com/12345":          0,
+		"":                                          0,
+	}
+	for link, want := range cases {
+		if got := liveRoomIDFromLink(link); got != want {
+			t.Fatalf("link %q 房间号错误: got %d want %d", link, got, want)
+		}
+	}
+}
+
+type liveRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f liveRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestLiveHeartbeatUsesPureUUIDAndRefreshesParams(t *testing.T) {
+	var gotForm url.Values
+	httpClient := sign.NewHTTP()
+	httpClient.Client.Transport = liveRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		gotForm, _ = url.ParseQuery(string(body))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"secret_key":"new-key","secret_rule":[0],"timestamp":123456,"heartbeat_interval":30}}`)),
+			Request:    r,
+		}, nil
+	})
+	svc := &LiveService{http: httpClient, signer: plugins.LiveHeartbeatSigner{}}
+	params := &roomHeartbeatParams{SecretKey: "old-key", Timestamp: 1, Interval: 60}
+	room := liveMedal{RoomID: 10, ParentArea: 2, AreaID: 3}
+	creds := map[string]any{"live_buvid": "buvid-test", "bili_jct": "csrf-test"}
+	device := `["buvid-test","11111111-1111-4111-8111-111111111111"]`
+	next, err := svc.heartbeat(context.Background(), creds, room, params, device, "11111111-1111-4111-8111-111111111111", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(gotForm.Get("s")), &payload); err != nil {
+		t.Fatalf("空签名规则下 s 应为原始 JSON: %v", err)
+	}
+	if payload["uuid"] != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("payload uuid 错误: %#v", payload["uuid"])
+	}
+	if payload["buvid"] != "buvid-test" || payload["seq_id"] != float64(7) {
+		t.Fatalf("payload 字段错误: %#v", payload)
+	}
+	if gotForm.Get("device") != device {
+		t.Fatalf("表单 device 错误: %s", gotForm.Get("device"))
+	}
+	if gotForm.Get("id") != "[2,3,7,10]" {
+		t.Fatalf("表单 id 序号错误: %s", gotForm.Get("id"))
+	}
+	if next.SecretKey != "new-key" || next.Timestamp != 123456 || next.Interval != 45 {
+		t.Fatalf("心跳参数未按响应刷新: %#v", next)
+	}
+}
+
+func TestLiveDiscoverUsesMedalInfo(t *testing.T) {
+	httpClient := sign.NewHTTP()
+	httpClient.Client.Transport = liveRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"list":[{"live_status":1,"target_name":"主播","medal_info":{"target_id":88,"level":12,"medal_name":"粉丝牌"}},{"live_status":0,"medal_info":{"target_id":99,"level":20,"medal_name":"离线"}}]}}`)),
+			Request:    r,
+		}, nil
+	})
+	svc := &LiveService{http: httpClient}
+	medals, err := svc.discover(context.Background(), map[string]any{"dede_user_id": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(medals) != 1 || medals[0].RUID != 88 || medals[0].MedalName != "粉丝牌" || medals[0].MedalLevel != 12 {
+		t.Fatalf("medal_info 解析错误: %#v", medals)
+	}
+	if medals[0].RoomID != 88 || !medals[0].ResolveByUID {
+		t.Fatalf("缺少房间号时应按 UID 解析: %#v", medals[0])
+	}
+}
+
+func TestLiveHeartbeatSignsPHPOrderedPayload(t *testing.T) {
+	var gotForm url.Values
+	httpClient := sign.NewHTTP()
+	httpClient.Client.Transport = liveRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		gotForm, _ = url.ParseQuery(string(body))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{}}`)),
+			Request:    r,
+		}, nil
+	})
+	svc := &LiveService{http: httpClient, signer: plugins.LiveHeartbeatSigner{}}
+	params := &roomHeartbeatParams{SecretKey: "test-key", SecretRule: []int{0}, Timestamp: 1, Interval: 60}
+	room := liveMedal{RoomID: 10, ParentArea: 2, AreaID: 3}
+	creds := map[string]any{"live_buvid": "buvid-test", "bili_jct": "csrf-test"}
+	if _, err := svc.heartbeat(context.Background(), creds, room, params, "device", "uuid-test", 7); err != nil {
+		t.Fatal(err)
+	}
+	expected := `{"platform":"web","parent_id":2,"area_id":3,"seq_id":7,"room_id":10,"buvid":"buvid-test","uuid":"uuid-test","ets":1,"time":60,"ts":` + gotForm.Get("ts") + `}`
+	expectedSign, err := (plugins.LiveHeartbeatSigner{}).Sign(expected, []int{0}, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotForm.Get("s") != expectedSign {
+		t.Fatalf("心跳签名未按 PHP 字段顺序计算\nwant %s\ngot  %s", expectedSign, gotForm.Get("s"))
 	}
 }

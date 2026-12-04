@@ -36,6 +36,9 @@ func (p *Tieba) CredentialRules() []sign.CredentialRule {
 func (p *Tieba) SupportedActions() []string { return []string{"daily_sign"} }
 
 func (p *Tieba) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+	if strings.TrimSpace(sign.ValueString(creds["bduss"])) == "" {
+		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "缺少平台凭据：bduss", 422)
+	}
 	c := newTiebaClient(p.http, creds)
 	return c.profile(context.Background())
 }
@@ -54,8 +57,10 @@ func (p *Tieba) Execute(ctx context.Context, c *sign.Context) (*sign.Result, err
 		cache = sign.Map(profile["liked_forums"])
 	}
 	var targetIDs []string
-	if raw := sign.Slice(c.Options["retry_forum_ids"]); raw != nil {
-		for _, v := range raw {
+	if raw, ok := c.Options["retry_forum_ids"]; ok {
+		// 显式空数组表示“补签零个目标”，与“未提供字段”区分开。
+		targetIDs = make([]string, 0)
+		for _, v := range sign.Slice(raw) {
 			if s := strings.TrimSpace(sign.ValueString(v)); s != "" {
 				targetIDs = append(targetIDs, s)
 			}
@@ -208,11 +213,11 @@ func (c *tiebaClient) tbs(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if resp.Status == 0 || resp.Status == 429 || resp.Status >= 500 {
-		return "", sign.Fail("UPSTREAM_REQUEST_FAILED", "贴吧服务暂时不可用", 502)
+	if resp.Status < 200 || resp.Status >= 300 {
+		return "", sign.Fail("UPSTREAM_HTTP_ERROR", "贴吧返回 HTTP "+itoa(resp.Status), 502)
 	}
 	if resp.JSON == nil {
-		return "", sign.Fail("TIEBA_RESPONSE_INVALID", "贴吧返回了无法识别的响应", 502)
+		return "", sign.Fail("UPSTREAM_RESPONSE_INVALID", "贴吧返回了无法识别的响应", 502)
 	}
 	if sign.ValueInt(resp.JSON["is_login"]) != 1 {
 		return "", sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "贴吧登录状态已经失效", 422)
@@ -244,8 +249,14 @@ func (c *tiebaClient) fetchUser(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, sign.Fail("UPSTREAM_HTTP_ERROR", "贴吧返回 HTTP "+itoa(resp.Status), 502)
+	}
+	if resp.JSON == nil {
+		return nil, sign.Fail("UPSTREAM_RESPONSE_INVALID", "贴吧返回了无法识别的响应", 502)
+	}
 	user := sign.Map(resp.JSON["user"])
-	if user == nil {
+	if len(user) == 0 {
 		msg := firstText(resp.JSON["error_msg"], "获取贴吧账号资料失败")
 		return nil, sign.Fail("TIEBA_PROFILE_FAILED", msg, 502)
 	}
@@ -271,16 +282,14 @@ func (c *tiebaClient) forumPage(ctx context.Context, page int) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, sign.Fail("UPSTREAM_HTTP_ERROR", "贴吧返回 HTTP "+itoa(resp.Status), 502)
+	}
 	if resp.JSON == nil {
-		return nil, sign.Fail("TIEBA_FORUM_LIST_FAILED", "获取贴吧列表失败：响应格式错误", 502)
+		return nil, sign.Fail("UPSTREAM_RESPONSE_INVALID", "获取贴吧列表失败：响应格式错误", 502)
 	}
 	if code := sign.ValueString(resp.JSON["error_code"]); code != "0" && code != "" {
 		return nil, sign.Fail("TIEBA_FORUM_LIST_FAILED", firstText(resp.JSON["error_msg"], "获取贴吧列表失败"), 502)
-	}
-	if page == 1 {
-		if _, ok := resp.JSON["forum_list"]; !ok {
-			return nil, sign.Fail("TIEBA_FORUM_LIST_FAILED", "获取贴吧列表失败：响应格式错误", 502)
-		}
 	}
 	return resp.JSON, nil
 }
@@ -460,11 +469,19 @@ func (c *tiebaClient) signForum(ctx context.Context, forum tiebaForum, tbs strin
 		return detail
 	}
 
+	if resp.Status < 200 || resp.Status >= 300 {
+		detail.record = sign.Record{
+			Key: "forum:" + forum.FID, Action: "forum_sign", Status: "failed",
+			TargetType: "forum", TargetID: forum.FID, TargetName: forum.Name,
+			Code: "UPSTREAM_HTTP_ERROR", Message: "贴吧返回 HTTP " + itoa(resp.Status),
+		}
+		return detail
+	}
 	if resp.JSON == nil {
 		detail.record = sign.Record{
 			Key: "forum:" + forum.FID, Action: "forum_sign", Status: "failed",
 			TargetType: "forum", TargetID: forum.FID, TargetName: forum.Name,
-			Code: "UPSTREAM_REQUEST_FAILED", Message: "贴吧返回了无法识别的响应",
+			Code: "UPSTREAM_RESPONSE_INVALID", Message: "贴吧返回了无法识别的响应",
 		}
 		return detail
 	}
@@ -474,7 +491,9 @@ func (c *tiebaClient) signForum(ctx context.Context, forum tiebaForum, tbs strin
 	switch code {
 	case "0":
 		status = "succeeded"
-		if resp.JSON["error_msg"] == nil {
+		if raw, ok := resp.JSON["error_msg"]; ok {
+			message = sign.ValueString(raw)
+		} else {
 			message = "签到成功"
 		}
 	case "160002":

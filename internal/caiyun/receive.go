@@ -81,13 +81,13 @@ func (c *Client) PrepareReceive(ctx context.Context) error {
 	if c.receiveWarmUp {
 		return nil
 	}
-	if err := c.WarmUp(ctx); err != nil {
-		return err
+	// 预热只影响风控观感，失败不应阻断真实领取；与上游忽略预热错误一致。
+	if err := c.WarmUp(ctx); err == nil {
+		if c.warmUpEnabled {
+			c.journaling(ctx, receiveWarmUpKeyword)
+		}
+		c.receiveWarmUp = true
 	}
-	if c.warmUpEnabled {
-		c.journaling(ctx, receiveWarmUpKeyword)
-	}
-	c.receiveWarmUp = true
 	return nil
 }
 

@@ -106,6 +106,17 @@ func TestJWTExpiryAndUserDomain(t *testing.T) {
 	if !ok || expiry.Unix() != 1800000000 {
 		t.Fatalf("exp 解析失败: ok=%v expiry=%v", ok, expiry)
 	}
+	millis := testJWT(time.Unix(1800000000, 0), "domain-42")
+	parts := strings.Split(millis, ".")
+	payload, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	var claim map[string]any
+	_ = json.Unmarshal(payload, &claim)
+	claim["exp"] = float64(1800000000000)
+	raw, _ := json.Marshal(claim)
+	millis = parts[0] + "." + base64.RawURLEncoding.EncodeToString(raw) + "." + parts[2]
+	if expiry, ok := JWTExpiry(millis); !ok || expiry.Unix() != 1800000000 {
+		t.Fatalf("毫秒 exp 应解析为同一时刻: ok=%v expiry=%v", ok, expiry)
+	}
 	if got := userDomainIDFromJWT(token); got != "domain-42" {
 		t.Fatalf("userDomainId 解析失败: %q", got)
 	}

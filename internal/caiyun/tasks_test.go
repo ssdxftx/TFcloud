@@ -27,7 +27,9 @@ type taskServer struct {
 	onClick func(server *taskServer, market string, id int)
 	// onReward 在领取任务奖励之后调用，用来模拟服务端清掉领奖位。
 	onReward func(server *taskServer, market string, id int)
-	t        *testing.T
+	// portalStatus 非 0 时让入口页返回该状态码，用于验证预热失败降级。
+	portalStatus int
+	t            *testing.T
 }
 
 func (s *taskServer) setTable(market, body string) {
@@ -58,6 +60,11 @@ func (s *taskServer) start(t *testing.T) *Client {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/portal/"):
+			if s.portalStatus != 0 {
+				w.WriteHeader(s.portalStatus)
+				_, _ = w.Write([]byte("portal unavailable"))
+				return
+			}
 			_, _ = w.Write([]byte("<html></html>"))
 		case strings.HasSuffix(r.URL.Path, "/visitlog/journaling"):
 			_, _ = w.Write([]byte(`{"code":0}`))
@@ -176,6 +183,15 @@ func TestTaskListRejectsBusinessFailure(t *testing.T) {
 	client := srv.start(t)
 	if _, err := client.TaskList(context.Background(), signInMarketMain); err == nil {
 		t.Fatal("非 0 code 必须报错")
+	}
+}
+
+func TestTaskListV2RejectsMissingResult(t *testing.T) {
+	srv := &taskServer{}
+	srv.setGroup(taskTemporaryGroup, `{"code":0,"success":true}`)
+	client := srv.start(t)
+	if _, err := client.TaskListV2(context.Background(), taskTemporaryGroup); err == nil {
+		t.Fatal("成功响应缺少 result 对象时必须报错")
 	}
 }
 
@@ -330,6 +346,65 @@ func TestAdvanceTaskSkipsRealBehaviour(t *testing.T) {
 	}
 }
 
+func TestAdvanceTaskSkipsUpstreamSpecialTasks(t *testing.T) {
+	srv := &taskServer{}
+	srv.setTable(signInMarketMain, taskTable(
+		`{"id":106,"name":"手动上传一个文件","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":113,"name":"使用PC客户端","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":431,"name":"去使用移动云手机","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":434,"name":"分享文件领好礼","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":547,"name":"加入一个知识库","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":585,"name":"去体验AI相机","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":604,"name":"去云盘图书馆阅读书籍","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":609,"name":"和AI助手对话","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":1075,"name":"和AI助手对话","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+		`{"id":9999,"name":"体验AI相机","currstep":0,"stepTypeSet":["sendcloud","click"]}`,
+	))
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("任务表执行失败: %v", err)
+	}
+	if len(srv.clicks) != 0 {
+		t.Fatalf("真实行为任务不能发通用点击: %v", srv.clicks)
+	}
+	if run.Skipped != 10 {
+		t.Fatalf("真实行为任务应全部计入跳过，实际 %+v", run)
+	}
+	if len(run.Pending) != 0 {
+		t.Fatalf("跳过项不应记为未确认: %v", run.Pending)
+	}
+}
+
+func TestRunTaskTableProceedsWhenWarmUpFails(t *testing.T) {
+	srv := &taskServer{portalStatus: http.StatusInternalServerError}
+	srv.setTable(signInMarketMain, taskTable(
+		`{"id":500,"name":"纯点击任务","currstep":0,"process":0,"stepTypeSet":["click"]}`,
+	))
+	srv.onClick = func(server *taskServer, _ string, _ int) {
+		server.setTable(signInMarketMain, taskTable(
+			`{"id":500,"name":"纯点击任务","currstep":1,"process":100,"state":"FINISH","stepTypeSet":["click"]}`,
+		))
+	}
+	client := srv.start(t)
+
+	run, err := client.RunTaskTable(context.Background(), TaskOptions{
+		Act: true, Delay: time.Millisecond, StallStep: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("预热失败不应阻断任务表: %v", err)
+	}
+	if len(srv.clicks) == 0 {
+		t.Fatal("预热失败后仍应继续点击纯协议任务")
+	}
+	if len(run.Done) != 1 || !strings.Contains(run.Done[0], "500") {
+		t.Fatalf("任务应被确认完成: %+v", run)
+	}
+}
+
 func TestAdvanceTaskPendingWhenStalled(t *testing.T) {
 	srv := &taskServer{}
 	srv.setTable(signInMarketMain, taskTable(
@@ -354,16 +429,33 @@ func TestAdvanceTaskPendingWhenStalled(t *testing.T) {
 
 func TestClaimTaskRewardsUsesReceiveTask(t *testing.T) {
 	srv := &taskServer{}
+	claimed1003 := `{"id":1003,"name":"领奖位","state":"FINISH","button":{"b":{"canReceive":true}},"stepTypeSet":["click"]}`
+	legacy700 := `{"id":700,"name":"旧版任务","status":1,"currstep":1,"stepTypeSet":["click"]}`
+	disabled800 := `{"id":800,"name":"下架任务","status":1,"enable":0,"stepTypeSet":["click"]}`
 	srv.setTable(signInMarketMain, taskTable(
 		// 已完成且有领奖位：走 receiveTask
-		`{"id":1003,"name":"领奖位","state":"FINISH","button":{"b":{"canReceive":true}},"stepTypeSet":["click"]}`,
+		claimed1003,
 		// 旧版 status=1 未领取
-		`{"id":700,"name":"旧版任务","status":1,"currstep":1,"stepTypeSet":["click"]}`,
+		legacy700,
 		// 587 的 status 不可信，不能领
 		`{"id":587,"name":"多步活动","status":1,"stepTypeSet":["click"]}`,
 		// enable=0 只影响是否推进，不影响已完成的奖励领取（与上游一致）
-		`{"id":800,"name":"下架任务","status":1,"enable":0,"stepTypeSet":["click"]}`,
+		disabled800,
 	))
+	srv.onReward = func(server *taskServer, market string, id int) {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		body := server.tables[market]
+		switch id {
+		case 1003:
+			body = strings.Replace(body, claimed1003, strings.Replace(claimed1003, "true", "false", 1), 1)
+		case 700:
+			body = strings.Replace(body, legacy700, strings.Replace(legacy700, `"status":1`, `"status":0`, 1), 1)
+		case 800:
+			body = strings.Replace(body, disabled800, strings.Replace(disabled800, `"status":1`, `"status":0`, 1), 1)
+		}
+		server.tables[market] = body
+	}
 	client := srv.start(t)
 
 	run, err := client.RunTaskTable(context.Background(), TaskOptions{Claim: true})
@@ -584,5 +676,32 @@ func TestTaskTableClaimsAgainAfterAdvancing(t *testing.T) {
 	}
 	if run.Claimed != 1 {
 		t.Fatalf("领取计数不对: %+v", run)
+	}
+}
+
+func TestTaskListLegacyFallbackParsesGroups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/signin/task/taskList") {
+			t.Errorf("未预期请求: %s", r.URL.Path)
+			return
+		}
+		if r.URL.Query().Get("marketname") != signInMarketMail {
+			t.Errorf("marketname 不对: %s", r.URL.Query().Get("marketname"))
+		}
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"email":[{"id":901,"name":"邮箱任务","status":1}]}}`))
+	}))
+	defer server.Close()
+
+	old := legacyMarketURL
+	legacyMarketURL = server.URL
+	defer func() { legacyMarketURL = old }()
+
+	client := testClient(t, Endpoints{MobileMarket: server.URL + "/ycloud", Portal: server.URL + "/portal/mobilecloud/index.html"})
+	tasks, err := client.taskListLegacy(context.Background(), signInMarketMail)
+	if err != nil {
+		t.Fatalf("旧版任务表读取失败: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].ID != 901 || tasks[0].MarketName != signInMarketMail || tasks[0].Group != "email" {
+		t.Fatalf("旧版任务表解析错误: %#v", tasks)
 	}
 }

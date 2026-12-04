@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"tfcloud/internal/caiyun"
@@ -76,7 +77,9 @@ func (p *Caiyun) ValidateAccountWithRefresh(creds map[string]any) (*sign.Profile
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	info, err := session.client.SignInInfo(ctx)
+	info, err := session.signInWithJWTRecovery(ctx, func() (*caiyun.SignInState, error) {
+		return session.client.SignInInfo(ctx)
+	})
 	if err != nil {
 		return nil, nil, caiyunUpstreamError(err)
 	}
@@ -121,7 +124,9 @@ func (p *Caiyun) Execute(ctx context.Context, c *sign.Context) (*sign.Result, er
 	}
 	// 签到结论已确定，再走「入账」环节：领云朵 + 任务表。
 	// 这两步失败只补提示，不翻转签到状态，避免把已经签成功的账号记成失败。
-	if record.Status == "succeeded" || record.Status == "already_done" {
+	// 任务表与签到相互独立：签到失败时仍要领取历史云朵、推进可完成任务；
+	// 只有命中风控时跳过，避免在风控状态下继续打请求。
+	if record.Code != "CAIYUN_RISK_CONTROL" {
 		session.postSignSteps(ctx, c, &record)
 	}
 	c.Emit(record)
@@ -173,8 +178,50 @@ type caiyunSession struct {
 	changed  bool
 
 	jwtExpiry time.Time
+	// refreshTried 防止同一会话对 authorization 续期重复发起请求。
+	refreshTried bool
 	// deviceWarning 记录设备指纹注册失败的原因：签到照跑，但要在结果里说明。
 	deviceWarning string
+}
+
+// caiyunAuthorizationRefreshLead 与上游一致：到期前 72 小时主动轮换，
+// 硬过期后 refreshToken 会被拒绝，只能重新授权。
+const caiyunAuthorizationRefreshLead = 72 * time.Hour
+
+func caiyunAuthorizationNeedsRefresh(expireAt int64, now time.Time) bool {
+	if expireAt <= 0 {
+		return false
+	}
+	return expireAt <= now.Add(caiyunAuthorizationRefreshLead).UnixMilli()
+}
+
+type caiyunCachedAuthorization struct {
+	Authorization string
+	ExpireAt      int64
+}
+
+var caiyunAuthorizationCache sync.Map
+var caiyunRefreshLocks sync.Map
+
+func caiyunRefreshLock(phone string) *sync.Mutex {
+	value, _ := caiyunRefreshLocks.LoadOrStore(phone, &sync.Mutex{})
+	return value.(*sync.Mutex)
+}
+
+func caiyunLatestAuthorization(phone string, current *caiyun.Credentials) *caiyun.Credentials {
+	value, ok := caiyunAuthorizationCache.Load(phone)
+	if !ok {
+		return current
+	}
+	entry, ok := value.(caiyunCachedAuthorization)
+	if !ok || entry.ExpireAt <= current.ExpireAt {
+		return current
+	}
+	parsed, err := caiyun.ParseAuthorization(entry.Authorization)
+	if err != nil {
+		return current
+	}
+	return parsed
 }
 
 // openSession 完成「凭据解析 + 设备指纹 + 登录态」三件事。
@@ -187,6 +234,8 @@ func (p *Caiyun) openSession(ctx context.Context, creds map[string]any) (*caiyun
 	if err != nil {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "authorization 无效："+err.Error(), 422)
 	}
+	auth = caiyunLatestAuthorization(auth.Phone, auth)
+	cloned["authorization"] = auth.Authorization
 
 	client, err := p.newClient(cloned)
 	if err != nil {
@@ -197,6 +246,10 @@ func (p *Caiyun) openSession(ctx context.Context, creds map[string]any) (*caiyun
 	session := &caiyunSession{creds: cloned, auth: auth, client: client, phone: auth.Phone}
 	if err := session.bootstrapDevice(ctx); err != nil {
 		return nil, err
+	}
+	if caiyunAuthorizationNeedsRefresh(session.auth.ExpireAt, time.Now()) {
+		// 提前续期不阻塞本次执行：刷新失败时仍按原凭据尝试。
+		session.tryRefreshAuthorization(ctx)
 	}
 	if err := session.bootstrapLogin(ctx); err != nil {
 		return nil, err
@@ -240,12 +293,20 @@ func (s *caiyunSession) bootstrapDevice(ctx context.Context) error {
 		s.client.RawHTTPClient(),
 		s.client.Endpoints().DeviceProfile,
 		s.client.UserAgent(),
-		caiyun.DeviceModel{},
+		s.client.Model(),
 	)
 	if err != nil {
 		// 注册失败不阻塞签到：仍然带上本地 deviceId 发请求，并在结果里提示。
+		// 这个降级 ID 必须回写，否则每次运行都会换设备身份，风控一致性更差。
 		s.deviceWarning = err.Error()
 		s.identity = caiyun.DeviceIdentity{DeviceID: s.client.DeviceID(), UserAgent: s.client.UserAgent()}
+		if identity := strings.TrimSpace(s.client.DeviceID()); identity != "" {
+			s.creds["device_id"] = identity
+		}
+		if smid := strings.TrimSpace(s.client.SMID()); smid != "" {
+			s.creds["smid"] = smid
+		}
+		s.changed = true
 		return nil
 	}
 	s.identity = identity
@@ -256,6 +317,26 @@ func (s *caiyunSession) bootstrapDevice(ctx context.Context) error {
 	}
 	s.changed = true
 	return nil
+}
+
+// forceLogin 丢掉缓存 JWT 后重新换取，用于上游明确返回 90001 的场景。
+func (s *caiyunSession) forceLogin(ctx context.Context) error {
+	delete(s.creds, "jwt_token")
+	delete(s.creds, "jwt_token_expires_at")
+	s.jwtExpiry = time.Time{}
+	return s.bootstrapLogin(ctx)
+}
+
+// signInWithJWTRecovery 先按缓存 JWT 请求；只有上游明确回 90001 才重登一次。
+func (s *caiyunSession) signInWithJWTRecovery(ctx context.Context, fn func() (*caiyun.SignInState, error)) (*caiyun.SignInState, error) {
+	state, err := fn()
+	if err != nil || state == nil || state.Code != "90001" {
+		return state, err
+	}
+	if reloginErr := s.forceLogin(ctx); reloginErr != nil {
+		return state, err
+	}
+	return fn()
 }
 
 // bootstrapLogin 复用/换取 JWT。
@@ -277,10 +358,24 @@ func (s *caiyunSession) bootstrapLogin(ctx context.Context) error {
 			return sign.Fail("CAIYUN_CHANNEL_UNAVAILABLE", "移动云盘出票通道暂不可用，请稍后重试（无需重新获取 authorization）", 503)
 		}
 		if errors.Is(err, caiyun.ErrCredentialExpired) {
-			if refreshed := s.tryRefreshAuthorization(ctx); refreshed {
-				if result, err = s.client.Login(loginCtx, s.auth.Authorization, s.phone); err == nil {
+			refreshed := false
+			if !s.refreshTried {
+				refreshed = s.tryRefreshAuthorization(ctx)
+			}
+			if refreshed {
+				result, err = s.client.Login(loginCtx, s.auth.Authorization, s.phone)
+				if err == nil {
 					s.rememberLogin(result)
 					return nil
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if errors.Is(err, caiyun.ErrTicketTargetUnavailable) {
+					return sign.Fail("CAIYUN_CHANNEL_UNAVAILABLE", "移动云盘出票通道暂不可用，请稍后重试（无需重新获取 authorization）", 503)
+				}
+				if !errors.Is(err, caiyun.ErrCredentialExpired) {
+					return sign.Fail("UPSTREAM_REQUEST_FAILED", "换取移动云盘登录态失败："+err.Error(), 502)
 				}
 			}
 			return sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "移动云盘登录态已失效，请重新获取 authorization", 422)
@@ -305,6 +400,22 @@ func (s *caiyunSession) rememberLogin(result *caiyun.AuthorizationResult) {
 
 // tryRefreshAuthorization 走 APP refreshToken 通道换新的 authorization。
 func (s *caiyunSession) tryRefreshAuthorization(ctx context.Context) bool {
+	if s.refreshTried {
+		return false
+	}
+	s.refreshTried = true
+	lock := caiyunRefreshLock(s.phone)
+	lock.Lock()
+	defer lock.Unlock()
+	if latest := caiyunLatestAuthorization(s.phone, s.auth); latest != s.auth {
+		s.auth = latest
+		s.client.SetAuth(latest.AuthBase64)
+		s.creds["authorization"] = latest.Authorization
+		delete(s.creds, "jwt_token")
+		delete(s.creds, "jwt_token_expires_at")
+		s.changed = true
+		return true
+	}
 	refreshCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	// x-yun-uni 是上游识别租户的头；从既存 JWT 里取，取不到就留空（旧行为）。
@@ -320,6 +431,11 @@ func (s *caiyunSession) tryRefreshAuthorization(ctx context.Context) bool {
 	s.auth = parsed
 	s.client.SetAuth(parsed.AuthBase64)
 	s.creds["authorization"] = parsed.Authorization
+	caiyunAuthorizationCache.Store(s.phone, caiyunCachedAuthorization{Authorization: parsed.Authorization, ExpireAt: parsed.ExpireAt})
+	// 凭据已替换，旧 JWT 不能跨凭据继续使用；交给 bootstrapLogin 重新换票。
+	delete(s.creds, "jwt_token")
+	delete(s.creds, "jwt_token_expires_at")
+	s.jwtExpiry = time.Time{}
 	s.changed = true
 	return true
 }
@@ -380,7 +496,9 @@ func (s *caiyunSession) dailySign(ctx context.Context, c *sign.Context) (sign.Re
 		s.deviceWarning = strings.TrimSpace(s.deviceWarning + " " + err.Error())
 	}
 
-	before, err := s.client.SignInInfo(ctx)
+	before, err := s.signInWithJWTRecovery(ctx, func() (*caiyun.SignInState, error) {
+		return s.client.SignInInfo(ctx)
+	})
 	if err != nil {
 		return record, caiyunUpstreamError(err)
 	}
@@ -526,6 +644,12 @@ func (s *caiyunSession) postSignSteps(ctx context.Context, c *sign.Context, reco
 	// claimOnce 领一次云朵，并把回读到的余额写回记录。
 	// 第二轮通常没有待领记录，此时不覆盖已有数字、也不追加提示。
 	claimOnce := func() {
+		if !s.identity.Registered {
+			// 领取接口要求真实设备标识；注册失败时继续领取只会被上游判定异常。
+			notes = append(notes, "设备指纹未注册，跳过云朵领取")
+			metrics["claim_skipped"] = "device_unregistered"
+			return
+		}
 		outcome, err := s.client.ClaimCloud(stepCtx)
 		switch {
 		case err != nil:
@@ -625,7 +749,7 @@ func caiyunBusinessError(code, message, prefix string) error {
 		return sign.Fail("CAIYUN_RISK_CONTROL", "移动云盘要求补充验证，请先在手机 App 内完成一次签到或验证", 409)
 	}
 	switch code {
-	case "4006", "05050006", "1010010015", "90001":
+	case "05050006", "1010010015":
 		return sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "移动云盘登录态已失效，请重新获取 authorization", 422)
 	}
 	return sign.Fail("CAIYUN_UPSTREAM_REJECTED", prefix+"："+message+"（code="+firstText(code, "missing")+"）", 502)

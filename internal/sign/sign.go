@@ -219,6 +219,7 @@ func isPrivateRedirectHost(host string) bool {
 
 type RequestOptions struct {
 	Query    url.Values
+	RawQuery string
 	Form     url.Values
 	JSONBody any
 	RawBody  []byte
@@ -238,12 +239,16 @@ type Response struct {
 }
 
 func (h *HTTP) Do(ctx context.Context, method, target string, opts RequestOptions) (*Response, error) {
-	if opts.Query != nil {
+	if opts.RawQuery != "" || opts.Query != nil {
 		sep := "?"
 		if strings.Contains(target, "?") {
 			sep = "&"
 		}
-		target += sep + opts.Query.Encode()
+		query := opts.RawQuery
+		if query == "" {
+			query = opts.Query.Encode()
+		}
+		target += sep + query
 	}
 	var body io.Reader
 	contentType := ""
@@ -271,6 +276,9 @@ func (h *HTTP) Do(ctx context.Context, method, target string, opts RequestOption
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Mozilla/5.0 TF-Sign/1.0")
+	}
 	if opts.Cookie != "" {
 		req.Header.Set("Cookie", opts.Cookie)
 	}

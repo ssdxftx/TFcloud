@@ -281,7 +281,7 @@ func (c *Client) QuerySpecToken(ctx context.Context, authorization, phone, sourc
 }
 
 func (r *specTokenResp) issue(sourceID string) (string, error) {
-	if r.Code == "05050006" || r.Code == "1010010015" || r.Code == "4006" {
+	if r.Code == "05050006" || r.Code == "1010010015" {
 		return "", fmt.Errorf("%w（code=%s）", ErrCredentialExpired, r.Code)
 	}
 	inner := r.Data.Result
@@ -359,11 +359,6 @@ func (c *Client) TyrzLogin(ctx context.Context, ssoToken string) (string, error)
 		message := strings.TrimSpace(result.Msg)
 		if message == "" {
 			message = strings.TrimSpace(result.Message)
-		}
-		if *result.Code == 4006 || *result.Code == 90001 {
-			if strings.Contains(message, "登录") || *result.Code == 4006 {
-				return "", fmt.Errorf("%w（tyrzLogin code=%d %s）", ErrCredentialExpired, *result.Code, message)
-			}
 		}
 		return "", fmt.Errorf("JWT 登录失败：code=%d %s", *result.Code, message)
 	}
@@ -501,11 +496,15 @@ func JWTExpiry(token string) (time.Time, bool) {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return time.Time{}, false
 	}
-	seconds, err := claims.Exp.Int64()
-	if err != nil || seconds <= 0 {
+	value, err := claims.Exp.Int64()
+	if err != nil || value <= 0 {
 		return time.Time{}, false
 	}
-	return time.Unix(seconds, 0), true
+	// 上游部分环境返回毫秒级 exp；按秒解释会把 token 当成“几十年后才过期”。
+	if value > 1_000_000_000_000 {
+		return time.UnixMilli(value), true
+	}
+	return time.Unix(value, 0), true
 }
 
 // UserDomainIDFromJWT 取出 JWT 里的租户号（sub.userDomainId）。

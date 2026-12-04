@@ -86,14 +86,15 @@ func (c *neteaseClient) profile(ctx context.Context) (*sign.Profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.Status == 0 || resp.Status == 429 || resp.Status >= 500 {
-		return nil, sign.Fail("UPSTREAM_REQUEST_FAILED", "网易云音乐服务暂时不可用", 502)
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, sign.Fail("UPSTREAM_HTTP_ERROR", "网易云音乐服务暂时不可用", 502)
 	}
 	if resp.JSON == nil {
-		return nil, sign.Fail("NETEASE_RESPONSE_INVALID", "网易云音乐返回了无法识别的响应", 502)
+		return nil, sign.Fail("UPSTREAM_RESPONSE_INVALID", "网易云音乐返回了无法识别的响应", 502)
 	}
 	account := sign.Map(resp.JSON["account"])
-	if sign.ValueInt(resp.JSON["code"]) != 200 || account == nil || sign.ValueString(account["id"]) == "" {
+	accountID := sign.ValueString(account["id"])
+	if sign.ValueInt(resp.JSON["code"]) != 200 || account == nil || accountID == "" || accountID == "0" {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "网易云音乐登录状态已经失效", 422)
 	}
 	profile := sign.Map(resp.JSON["profile"])
@@ -116,6 +117,12 @@ func (c *neteaseClient) dailySign(ctx context.Context) (status, code, message st
 	})
 	if err != nil {
 		return "", "", "", 0, err
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return "", "", "", 0, sign.Fail("UPSTREAM_HTTP_ERROR", "网易云音乐服务暂时不可用", 502)
+	}
+	if resp.JSON == nil {
+		return "", "", "", 0, sign.Fail("UPSTREAM_RESPONSE_INVALID", "网易云音乐返回了无法识别的响应", 502)
 	}
 	codeNum := -1
 	if v, ok := resp.JSON["code"]; ok {
@@ -294,18 +301,15 @@ func (c *iqiyiClient) profile(ctx context.Context) (*sign.Profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.Status == 0 || resp.Status == 429 || resp.Status >= 500 {
-		return nil, sign.Fail("UPSTREAM_REQUEST_FAILED", "爱奇艺服务暂时不可用", 502)
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, sign.Fail("UPSTREAM_HTTP_ERROR", "爱奇艺服务暂时不可用", 502)
 	}
 	if resp.JSON == nil {
-		return nil, sign.Fail("IQIYI_RESPONSE_INVALID", "爱奇艺返回了无法识别的响应", 502)
+		return nil, sign.Fail("UPSTREAM_RESPONSE_INVALID", "爱奇艺返回了无法识别的响应", 502)
 	}
 	code := sign.ValueString(resp.JSON["code"])
-	if code == "A00401" {
-		return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "爱奇艺登录状态已经失效", 422)
-	}
 	if code != "A00000" {
-		return nil, sign.Fail("IQIYI_API_FAILED", firstText(resp.JSON["message"], "获取爱奇艺账号资料失败"), 502)
+		return nil, sign.Fail("PLUGIN_CREDENTIAL_EXPIRED", "爱奇艺登录状态已经失效", 422)
 	}
 	data := sign.Map(resp.JSON["data"])
 	return &sign.Profile{
@@ -321,7 +325,7 @@ func (c *iqiyiClient) vipSign(ctx context.Context, accountID int64) sign.Record 
 		"agentversion": "1.0",
 		"appKey":       "basic_pcw",
 		"authCookie":   c.p00001,
-		"qyid":         strings.ToUpper(randHex(16)),
+		"qyid":         randHex(16),
 		"task_code":    "natural_month_sign",
 		"timestamp":    itoa(int(nowMillis())),
 		"typeCode":     "point",
@@ -333,13 +337,13 @@ func (c *iqiyiClient) vipSign(ctx context.Context, accountID int64) sign.Record 
 			"agentType":    "1",
 			"agentversion": "1.0",
 			"authCookie":   c.p00001,
-			"qyid":         strings.ToUpper(randHex(16)),
+			"qyid":         randHex(16),
 			"taskCode":     "iQIYI_mofhr",
 			"verticalCode": "iQIYI",
 		},
 	}
 	resp, err := c.http.PostJSON(ctx, "https://community.iqiyi.com/openApi/task/execute", sign.RequestOptions{
-		Query:    toValues(query),
+		RawQuery: iqiyiRawQuery(iqiyiVIPFieldOrder, query),
 		JSONBody: formJSON,
 		Cookie:   c.cookie(),
 		Referer:  "https://www.iqiyi.com/",
@@ -350,7 +354,22 @@ func (c *iqiyiClient) vipSign(ctx context.Context, accountID int64) sign.Record 
 	if err != nil {
 		rec.Status = "failed"
 		rec.Code = "IQIYI_ACTION_FAILED"
+		if e, ok := err.(*sign.Error); ok {
+			rec.Code = e.Code
+		}
 		rec.Message = err.Error()
+		return rec
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		rec.Status = "failed"
+		rec.Code = "UPSTREAM_HTTP_ERROR"
+		rec.Message = "爱奇艺返回 HTTP " + itoa(resp.Status)
+		return rec
+	}
+	if resp.JSON == nil {
+		rec.Status = "failed"
+		rec.Code = "UPSTREAM_RESPONSE_INVALID"
+		rec.Message = "爱奇艺返回了无法识别的响应"
 		return rec
 	}
 	outer := sign.ValueString(resp.JSON["code"])
@@ -399,17 +418,32 @@ func (c *iqiyiClient) scoreSign(ctx context.Context, accountID int64) sign.Recor
 	}
 	query["sign"] = c.signature(query, iqiyiScoreKey, false)
 	resp, err := c.http.Get(ctx, "https://community.iqiyi.com/openApi/score/add", sign.RequestOptions{
-		Query:   toValues(query),
-		Cookie:  c.cookie(),
-		Referer: "https://www.iqiyi.com/",
-		Headers: map[string]string{"User-Agent": iqiyiUA},
+		RawQuery: iqiyiRawQuery(iqiyiScoreFieldOrder, query),
+		Cookie:   c.cookie(),
+		Referer:  "https://www.iqiyi.com/",
+		Headers:  map[string]string{"User-Agent": iqiyiUA},
 	})
 	rec := sign.Record{Key: "account:score_sign", Action: "score_sign", TargetType: "account",
 		TargetID: itoa(int(accountID)), TargetName: "爱奇艺账号"}
 	if err != nil {
 		rec.Status = "failed"
 		rec.Code = "IQIYI_ACTION_FAILED"
+		if e, ok := err.(*sign.Error); ok {
+			rec.Code = e.Code
+		}
 		rec.Message = err.Error()
+		return rec
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		rec.Status = "failed"
+		rec.Code = "UPSTREAM_HTTP_ERROR"
+		rec.Message = "爱奇艺返回 HTTP " + itoa(resp.Status)
+		return rec
+	}
+	if resp.JSON == nil {
+		rec.Status = "failed"
+		rec.Code = "UPSTREAM_RESPONSE_INVALID"
+		rec.Message = "爱奇艺返回了无法识别的响应"
 		return rec
 	}
 	outer := sign.ValueString(resp.JSON["code"])
@@ -427,12 +461,6 @@ func (c *iqiyiClient) scoreSign(ctx context.Context, accountID int64) sign.Recor
 	default:
 		rec.Status = "failed"
 	}
-	if outer == "A00401" {
-		rec.Status = "failed"
-		rec.Code = "PLUGIN_CREDENTIAL_EXPIRED"
-		rec.Message = "爱奇艺登录状态已经失效"
-		return rec
-	}
 	rec.Code = code
 	rec.Message = firstText(first["message"], resp.JSON["message"], map[bool]string{true: "积分签到成功", false: "积分签到失败"}[rec.Status == "succeeded"])
 	rec.Rewards = map[string]any{"points": sign.ValueInt(first["score"])}
@@ -440,10 +468,17 @@ func (c *iqiyiClient) scoreSign(ctx context.Context, accountID int64) sign.Recor
 	return rec
 }
 
-func toValues(m map[string]string) url.Values {
-	v := url.Values{}
-	for k, val := range m {
-		v.Set(k, val)
+func iqiyiRawQuery(order []string, data map[string]string) string {
+	parts := make([]string, 0, len(order)+1)
+	for _, key := range order {
+		value, ok := data[key]
+		if !ok {
+			continue
+		}
+		parts = append(parts, url.QueryEscape(key)+"="+url.QueryEscape(value))
 	}
-	return v
+	if signValue, ok := data["sign"]; ok {
+		parts = append(parts, "sign="+url.QueryEscape(signValue))
+	}
+	return strings.Join(parts, "&")
 }

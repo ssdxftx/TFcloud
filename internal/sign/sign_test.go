@@ -81,3 +81,30 @@ func newTestRequest(t *testing.T, method, target string) *http.Request {
 	}
 	return req
 }
+
+func TestRawQueryPreservesOrderAndDefaultUserAgent(t *testing.T) {
+	client := NewHTTP()
+	var gotQuery, gotUA string
+	client.Client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotQuery = r.URL.RawQuery
+		gotUA = r.Header.Get("User-Agent")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+			Request:    r,
+		}, nil
+	})
+	_, err := client.Get(context.Background(), "https://example.com/x", RequestOptions{
+		RawQuery: "z=1&a=2&sign=last",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotQuery != "z=1&a=2&sign=last" {
+		t.Fatalf("RawQuery 顺序被改变: %s", gotQuery)
+	}
+	if gotUA != "Mozilla/5.0 TF-Sign/1.0" {
+		t.Fatalf("默认 User-Agent 错误: %q", gotUA)
+	}
+}

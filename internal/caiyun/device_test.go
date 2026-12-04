@@ -92,6 +92,34 @@ func TestClientInfoMatchesDeviceIdentity(t *testing.T) {
 	}
 }
 
+func TestDeviceIdentityKeepsModelWhenRegistrationOmitsProfile(t *testing.T) {
+	model := deviceModels[2]
+	client := NewClient(WithDeviceIdentity(DeviceIdentity{
+		DeviceID:  "BOLDDEVICE",
+		SMID:      "smid-old",
+		UserAgent: UserAgentFor(model),
+		Profile:   model,
+	}))
+	client.SetDeviceIdentity(DeviceIdentity{
+		DeviceID:  "BNEWDEVICE",
+		SMID:      "smid-new",
+		UserAgent: UserAgentFor(model),
+	})
+	if client.Model().Model != model.Model {
+		t.Fatalf("注册回调未保留机型: %+v", client.Model())
+	}
+	headers := client.baseHeaders("https://m.mcloud.139.com/ycloud/signin/page/infoV3", nil)
+	info := headers["X-Yun-Client-Info"]
+	for _, want := range []string{model.Brand, model.Model, model.Android, model.Resolution} {
+		if !strings.Contains(info, want) {
+			t.Fatalf("clientInfo 丢失机型字段 %q: %s", want, info)
+		}
+	}
+	if strings.Contains(info, "|android ||") {
+		t.Fatalf("clientInfo 不应出现空机型段: %s", info)
+	}
+}
+
 func TestUserAgentForUsesModelFields(t *testing.T) {
 	model := deviceModels[0]
 	ua := UserAgentFor(model)
