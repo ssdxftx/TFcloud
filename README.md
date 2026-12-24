@@ -6,7 +6,7 @@
 
 面向个人的多平台、多任务、多账号自动签到系统。
 后端由原版的 **PHP 8.4 + Webman + MySQL** 重写为 **Go 单二进制 + 内嵌 SQLite**，
-前端 UI（React 19 + HeroUI + Tailwind）**样式与交互完全继承**，接口契约保持兼容。
+前端 UI（React 19 + HeroUI + Tailwind）**样式与交互基本继承**；接口以统一信封为主，但部分契约与功能有调整（详见下文「兼容性说明」）。
 
 [![构建镜像](https://github.com/ssdxftx/TFcloud/actions/workflows/docker-image.yml/badge.svg)](https://github.com/ssdxftx/TFcloud/actions/workflows/docker-image.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](LICENSE)
@@ -102,8 +102,14 @@
 | 二进制 | — | 17–22MB（含前端） |
 | 前端 | React 19 + HeroUI | **完全一致**（仅安装页与构建输出路径改动） |
 
-接口层保持兼容：统一信封 `{code, message, data, request_id}`、Cookie 会话（后端仍接受已有 Bearer Token）、
-`X-Request-Id`、错误码与分页结构均未变，所以前端不需要改调用。
+接口层总体保持一致：统一信封 `{code, message, data, request_id}`、Cookie 会话（后端仍接受已有 Bearer Token）、
+`X-Request-Id`、错误码与分页结构基本未变。但以下差异需注意：
+
+- **人机验证**：由原版「滑块（`elapsed_ms` / `interaction_count`）」改为「图片验证码（`captcha_image` / `answer`）」，
+  `/api/auth/human-challenge` 与校验接口的载荷已变化；
+- **会话**：改为 HttpOnly Cookie + CSRF（`X-CSRF-Token`），登录响应不再返回 `access_token`；
+- **已裁剪能力**：配额（quota）、AstrBot 助手、QQ 登录/中转、扫码/短信登录、彩云滑块抢兑等未移植，
+  相关接口部分返回 `501`（`QQ_LOGIN_UNAVAILABLE` / `QQ_RELAY_UNAVAILABLE` / `PLATFORM_AUTH_METHOD_UNAVAILABLE` 等）。
 
 ---
 

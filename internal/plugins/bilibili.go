@@ -363,9 +363,8 @@ func (c *bilibiliClient) giveCoin(ctx context.Context, count int) sign.Record {
 		return failedRecord("give_coin", err)
 	}
 	rec := videoRecord(resp, "give_coin", video, "视频投币成功")
-	if rec.Status == "succeeded" {
-		rec.Rewards = map[string]any{"coins_spent": count}
-	}
+	// 对齐 PHP：无论投币成功与否都回填本次计划的硬币消耗数。
+	rec.Rewards = map[string]any{"coins_spent": count}
 	return rec
 }
 
@@ -555,12 +554,9 @@ func (c *bilibiliClient) comicSign(ctx context.Context) sign.Record {
 		return invalidRecord("comic_sign", "comic:comic_sign")
 	}
 	code := sign.ValueInt(resp.JSON["code"])
-	message := firstText(resp.JSON["message"], resp.JSON["msg"])
 	status := "failed"
 	if code == 0 {
 		status = "succeeded"
-	} else if alreadyDoneMessage(message) {
-		status = "already_done"
 	}
 	return sign.Record{
 		Key: "comic:comic_sign", Action: "comic_sign", Status: status,
@@ -621,8 +617,6 @@ func videoRecord(resp *sign.Response, action string, video map[string]any, succe
 	status := "failed"
 	if code == 0 {
 		status = "succeeded"
-	} else if alreadyDoneMessage(message) {
-		status = "already_done"
 	}
 	return sign.Record{
 		Key: action + ":" + sign.ValueString(video["aid"]), Action: action, Status: status,
@@ -664,7 +658,7 @@ func failedRecord(action string, err error) sign.Record {
 
 func alreadyDoneMessage(message string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(message))
-	for _, marker := range []string{"已领取", "已经领取", "已投币", "已经投币", "已分享", "已经分享", "已观看", "已经观看", "重复领取", "不能重复", "already"} {
+	for _, marker := range []string{"已领取", "已经领取", "already"} {
 		if strings.Contains(normalized, marker) {
 			return true
 		}

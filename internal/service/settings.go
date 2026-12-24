@@ -207,22 +207,11 @@ func (s *SettingsService) PublicSite() map[string]any {
 	site["today_signed_accounts"] = signedAccounts
 	site["today_signed_users"] = signedUsers
 
-	relayAppReady := str(site["qq_relay_application_status"]) == "active" &&
-		strings.TrimSpace(str(site["qq_relay_client_id"])) != "" &&
-		strings.TrimSpace(str(site["qq_relay_login_url"])) != "" &&
-		truthy(site["qq_relay_client_secret_configured"])
-	relayLegacyReady := strings.TrimSpace(str(site["qq_relay_authorize_url"])) != "" &&
-		truthy(site["qq_relay_decode_key_configured"]) &&
-		truthy(site["qq_relay_app_secret_configured"])
-	var providerReady bool
-	if str(site["qq_login_provider"]) == "relay" {
-		providerReady = relayAppReady || relayLegacyReady
-	} else {
-		providerReady = strings.TrimSpace(str(site["qq_app_id"])) != "" && truthy(site["qq_app_key_configured"])
-	}
-	site["qq_login_enabled"] = truthy(site["qq_login_enabled"]) &&
-		strings.TrimSpace(str(site["qq_callback_url"])) != "" && providerReady
-	site["registration_email_verification"] = truthy(site["registration_email_verification"])
+	// Go 版未移植 QQ 登录/中转（相关接口返回 501），因此不再对外声明 QQ 登录可用，
+	// 避免前端展示点击后必然失败的入口。
+	site["qq_login_enabled"] = false
+	// 对齐 PHP SettingsService::publicSite：邮件服务未启用时不会要求邮箱验证。
+	site["registration_email_verification"] = truthy(site["registration_email_verification"]) && truthy(mailGroup["enabled"])
 	site["mail_enabled"] = truthy(mailGroup["enabled"])
 	site["timezone_offset"] = time.Now().Format("-07:00")
 	site["today"] = time.Now().Format("2006-01-02")

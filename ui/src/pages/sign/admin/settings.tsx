@@ -9,7 +9,6 @@ import { useEffect, useState } from "react";
 import { toast } from "react-hot-toast";
 import {
   LuGlobe,
-  LuLogIn,
   LuMegaphone,
   LuSave,
   LuSettings2,
@@ -59,18 +58,6 @@ const defaults: SiteSettings = {
   qq_relay_verification_expires_at: "",
 };
 
-interface QqRelayApplicationResult {
-  client_id: string;
-  client_secret_configured: boolean;
-  status: "pending" | "active";
-  verified: boolean;
-  callback_url: string;
-  login_url?: string;
-  verification_url?: string;
-  verification_expires_at?: string;
-  verification_error?: string;
-}
-
 function normalizeSiteSettings(site: SiteSettings): SiteSettings {
   const legacyAnnouncement = site.announcement?.trim() || "";
   return {
@@ -85,9 +72,6 @@ export default function AdminSettingsPage() {
   const [form, setForm] = useState<SiteSettings>(defaults);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [applyingQqRelay, setApplyingQqRelay] = useState(false);
-  const [verifyingQqRelay, setVerifyingQqRelay] = useState(false);
-  const [savingCustomQqRelay, setSavingCustomQqRelay] = useState(false);
   useEffect(() => {
     apiRequest<SiteSettings>({ url: "/admin/settings/site" })
       .then((site) => setForm(normalizeSiteSettings(site)))
@@ -126,65 +110,6 @@ export default function AdminSettingsPage() {
       toast.error(errorMessage(error));
     } finally {
       setSaving(false);
-    }
-  };
-  const reloadSite = async () => {
-    setForm(normalizeSiteSettings(await apiRequest<SiteSettings>({ url: "/admin/settings/site" })));
-  };
-  const applyQqRelay = async () => {
-    setApplyingQqRelay(true);
-    try {
-      const result = await apiRequest<QqRelayApplicationResult>({
-        method: "POST",
-        url: "/admin/settings/qq-relay/apply",
-        timeout: 45000,
-      });
-      await reloadSite();
-      if (result.verified) {
-        toast.success("AppID、AppKey 申请成功，域名验证已完成");
-      } else {
-        toast(result.verification_error || "申请已提交，请稍后重新验证域名", { icon: "⚠️" });
-      }
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setApplyingQqRelay(false);
-    }
-  };
-  const verifyQqRelay = async () => {
-    setVerifyingQqRelay(true);
-    try {
-      await apiRequest<QqRelayApplicationResult>({
-        method: "POST",
-        url: "/admin/settings/qq-relay/verify",
-        timeout: 35000,
-      });
-      await reloadSite();
-      toast.success("域名验证成功，QQ 快捷登录已自动启用");
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setVerifyingQqRelay(false);
-    }
-  };
-  const saveCustomQqRelay = async () => {
-    setSavingCustomQqRelay(true);
-    try {
-      await apiRequest<QqRelayApplicationResult>({
-        method: "POST",
-        url: "/admin/settings/qq-relay/configure",
-        data: {
-          client_id: form.qq_relay_client_id?.trim() || "",
-          client_secret: form.qq_relay_client_secret?.trim() || "",
-        },
-        timeout: 35000,
-      });
-      await reloadSite();
-      toast.success("自定义 AppID 和 AppKey 已验证并加密保存");
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setSavingCustomQqRelay(false);
     }
   };
   if (loading)
@@ -301,7 +226,7 @@ export default function AdminSettingsPage() {
             <CardBody className="gap-3 px-6 pb-6">
               {[
                 ["维护模式", "向前端公开维护状态", "maintenance_mode", "warning"],
-                ["开放注册", "允许用户通过邮箱或 QQ 创建账号", "registration_enabled", "primary"],
+                ["开放注册", "允许用户通过邮箱创建账号", "registration_enabled", "primary"],
                 ["登录人机验证", "用户名密码登录前必须完成验证", "login_challenge_enabled", "primary"],
                 ["注册人机验证", "新用户注册前必须完成验证", "registration_challenge_enabled", "primary"],
                 ["注册邮箱验证", "注册时向邮箱发送验证码确认（需先启用邮件服务）", "registration_email_verification", "primary"],
@@ -316,140 +241,6 @@ export default function AdminSettingsPage() {
                 </div>
               ))}
               <div className="flex justify-end pt-2">{saveSiteButton("保存访问策略")}</div>
-            </CardBody>
-          </Card>
-        </Tab>
-
-        <Tab key="qq" title={<span className="flex items-center gap-2"><LuLogIn />QQ 登录</span>}>
-          <Card className="tf-glass-card max-w-4xl rounded-[26px]">
-            <CardHeader className="gap-3 px-6 pt-6">
-              <div className="grid h-11 w-11 place-items-center rounded-2xl bg-sky-500/10 font-semibold text-sky-500">QQ</div>
-              <div><h3 className="font-semibold">QQ 快捷登录</h3><p className="text-xs text-default-500">支持一键申请天方中转凭据和官方 QQ OAuth</p></div>
-            </CardHeader>
-            <CardBody className="gap-4 px-6 pb-6">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="flex items-center justify-between gap-3 rounded-2xl bg-default-100/70 px-4 py-3">
-                  <div><p className="text-sm font-medium">启用 QQ 登录</p><p className="text-xs text-default-400">配置完整后显示入口</p></div>
-                  <Switch isSelected={Boolean(form.qq_login_enabled)} onValueChange={(value) => field("qq_login_enabled", value)} />
-                </div>
-                <div className="flex items-center justify-between gap-3 rounded-2xl bg-default-100/70 px-4 py-3">
-                  <div><p className="text-sm font-medium">自动创建账号</p><p className="text-xs text-default-400">首次登录补充资料</p></div>
-                  <Switch isSelected={Boolean(form.qq_auto_register)} onValueChange={(value) => field("qq_auto_register", value)} />
-                </div>
-              </div>
-              <Select
-                label="身份提供方式"
-                selectedKeys={[form.qq_login_provider || "relay"]}
-                onSelectionChange={(keys) => field("qq_login_provider", String(Array.from(keys)[0] || "relay") as "relay" | "official")}
-              >
-                <SelectItem key="relay" description="自动申请独立 AppID 和 AppKey">天方 QQ 中转</SelectItem>
-                <SelectItem key="official" description="使用当前站点自己的 QQ 互联应用">官方 QQ OAuth</SelectItem>
-              </Select>
-              {form.qq_login_provider === "official" ? (
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <Input label="QQ 互联 App ID" value={form.qq_app_id || ""} onValueChange={(value) => field("qq_app_id", value)} />
-                  <Input label="QQ 互联 App Key" type="password" placeholder={form.qq_app_key_configured ? "已配置，留空则不修改" : "请输入 App Key"} value={form.qq_app_key || ""} onValueChange={(value) => field("qq_app_key", value)} />
-                </div>
-              ) : (
-                <div className="flex flex-col gap-4">
-                  <div className="rounded-3xl border border-sky-500/15 bg-gradient-to-br from-sky-500/10 via-content1 to-primary/5 p-5">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <p className="font-semibold">天方中转快捷申请</p>
-                          <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
-                            form.qq_relay_application_status === "active"
-                              ? "bg-success/10 text-success"
-                              : form.qq_relay_application_status === "pending"
-                                ? "bg-warning/10 text-warning"
-                                : "bg-default-100 text-default-500"
-                          }`}>
-                            {form.qq_relay_application_status === "active" ? "已验证" : form.qq_relay_application_status === "pending" ? "待验证" : "未申请"}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs leading-5 text-default-500">
-                          自动提交当前域名、发布验证文件并保存加密 AppKey，成功后立即启用 QQ 登录。
-                        </p>
-                      </div>
-                      {form.qq_relay_application_status === "pending" ? (
-                        <div className="flex flex-wrap gap-2">
-                          <Button variant="flat" isLoading={applyingQqRelay} onPress={() => void applyQqRelay()}>
-                            重新申请
-                          </Button>
-                          <Button color="warning" variant="flat" isLoading={verifyingQqRelay} onPress={() => void verifyQqRelay()}>
-                            重新验证域名
-                          </Button>
-                        </div>
-                      ) : form.qq_relay_application_status === "active" ? (
-                        <div className="flex items-center gap-2 rounded-2xl bg-success/10 px-3 py-2 text-xs font-medium text-success">
-                          <LuShieldCheck />申请已完成
-                        </div>
-                      ) : (
-                        <Button color="primary" className="tf-soft-button" isLoading={applyingQqRelay} onPress={() => void applyQqRelay()}>
-                          一键申请 AppID 和 Key
-                        </Button>
-                      )}
-                    </div>
-                    <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                      <Input
-                        label="中转 AppID"
-                        placeholder="site_xxx"
-                        value={form.qq_relay_client_id || ""}
-                        onValueChange={(value) => field("qq_relay_client_id", value)}
-                      />
-                      <Input
-                        label="中转 AppKey"
-                        type="password"
-                        placeholder={form.qq_relay_client_secret_configured ? "已加密保存，留空则不修改" : "qs_xxx"}
-                        value={form.qq_relay_client_secret || ""}
-                        onValueChange={(value) => field("qq_relay_client_secret", value)}
-                      />
-                      <Input
-                        className="sm:col-span-2"
-                        isReadOnly
-                        label="中转授权地址"
-                        placeholder="验证成功后自动填写"
-                        value={form.qq_relay_login_url || ""}
-                      />
-                    </div>
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-                      <p className="text-xs text-default-500">手动填写的凭据会先校验所属域名和回调地址，AppKey 只在后端加密保存。</p>
-                      <Button
-                        variant="flat"
-                        isDisabled={!form.qq_relay_client_id?.trim()}
-                        isLoading={savingCustomQqRelay}
-                        onPress={() => void saveCustomQqRelay()}
-                      >
-                        验证并保存自定义凭据
-                      </Button>
-                    </div>
-                    {form.qq_relay_application_status === "pending" && form.qq_relay_verification_expires_at && (
-                      <p className="mt-3 text-xs text-warning">验证挑战有效期至 {form.qq_relay_verification_expires_at}</p>
-                    )}
-                  </div>
-
-                  {form.qq_relay_application_status === "unconfigured" && (
-                    <details className="rounded-2xl border border-default-200 bg-default-50 px-4 py-3">
-                      <summary className="cursor-pointer text-sm font-medium text-default-600">兼容旧版中转配置</summary>
-                      <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                        <Input className="sm:col-span-2" label="旧版中转授权地址" type="url" placeholder="https://relay.example.com/qqlogin/oauth/" value={form.qq_relay_authorize_url || ""} onValueChange={(value) => field("qq_relay_authorize_url", value)} />
-                        <Input label="旧版回调解码密钥" type="password" placeholder={form.qq_relay_decode_key_configured ? "已配置，留空则不修改" : "请输入解码密钥"} value={form.qq_relay_decode_key || ""} onValueChange={(value) => field("qq_relay_decode_key", value)} />
-                        <Input label="旧版应用签名密钥" type="password" placeholder={form.qq_relay_app_secret_configured ? "已配置，留空则不修改" : "请输入应用签名密钥"} value={form.qq_relay_app_secret || ""} onValueChange={(value) => field("qq_relay_app_secret", value)} />
-                      </div>
-                    </details>
-                  )}
-                </div>
-              )}
-              <Input
-                isReadOnly={form.qq_login_provider === "relay"}
-                label="本站接收回调地址"
-                type="url"
-                description={form.qq_login_provider === "relay" ? "根据当前访问域名自动填写，申请时一并提交" : "必须与 QQ 互联后台填写的地址完全一致"}
-                placeholder="https://example.com/api/auth/qq/callback"
-                value={form.qq_callback_url || ""}
-                onValueChange={(value) => field("qq_callback_url", value)}
-              />
-              <div className="flex justify-end">{saveSiteButton("保存 QQ 登录设置")}</div>
             </CardBody>
           </Card>
         </Tab>

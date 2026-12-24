@@ -261,7 +261,7 @@ func (c *picaClient) dailySign(ctx context.Context) (sign.Record, error) {
 		beforeExp = 0
 	}
 
-	punch, err := c.apiRequest(ctx, "POST", "users/punch-in", map[string]any{}, token, false)
+	punch, err := c.apiRequest(ctx, "POST", "users/punch-in", nil, token, false)
 	if err != nil {
 		return sign.Record{}, err
 	}

@@ -194,10 +194,9 @@ func (s *AuthService) Register(in RegisterInput, ip, ua string) (map[string]any,
 		return nil, respond.NewError("USER_FIELD_DUPLICATE", "邮箱已被使用", 409)
 	}
 
-	if truthy(site["registration_email_verification"]) {
-		if !truthy(s.settings.Group("mail")["enabled"]) {
-			return nil, respond.NewError("REGISTRATION_EMAIL_VERIFICATION_UNAVAILABLE", "注册邮箱验证已开启，但邮件服务未配置", 409)
-		}
+	// 对齐 PHP AuthService::register：仅当注册邮箱验证开启且邮件服务可用时才消费验证码；
+	// 邮件未启用时原实现直接放行注册，而不是拒绝注册。
+	if truthy(site["registration_email_verification"]) && truthy(s.settings.Group("mail")["enabled"]) {
 		if err := s.ConsumeEmailCode(email, strings.TrimSpace(in.EmailCode), "register"); err != nil {
 			return nil, err
 		}

@@ -160,6 +160,32 @@ func (s *AccountService) Create(userID int64, input map[string]any) (map[string]
 		return nil, err
 	}
 
+	// 对齐 PHP PluginAccountService::create：同一平台账号（相同 external_user_id）重新登录时
+	// 视为"更新凭据"，不新建账号、保留原有签到计划。
+	if externalID := strings.TrimSpace(profile.ExternalID); externalID != "" {
+		var existingID int64
+		if err := s.store.Read.Get(&existingID, `SELECT id FROM TF_plugin_accounts
+			WHERE user_id=? AND plugin_code=? AND external_user_id=? AND deleted_at IS NULL`,
+			userID, pluginCode, externalID); err == nil {
+			return s.replaceCredentials(userID, existingID, pluginCode, credentials, profile)
+		}
+	}
+
+	// 凭据指纹去重：同一插件下相同凭据不可重复绑定。
+	fingerprint, err := s.credentialFingerprint(pluginCode, credentials)
+	if err != nil {
+		return nil, respond.NewError("CREDENTIAL_KEY_MISSING", "凭据指纹密钥尚未配置", 500)
+	}
+	var duplicate int
+	if err := s.store.Read.Get(&duplicate, `SELECT COUNT(1) FROM TF_plugin_credentials c
+		JOIN TF_plugin_accounts a ON a.id = c.account_id
+		WHERE a.plugin_code = ? AND c.fingerprint = ? AND a.deleted_at IS NULL`, pluginCode, fingerprint); err != nil {
+		return nil, respond.Internal("检查凭据失败")
+	}
+	if duplicate > 0 {
+		return nil, respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
+	}
+
 	now := database.Now()
 	tx, err := s.store.Write.Beginx()
 	if err != nil {
@@ -375,6 +401,121 @@ func credentialType(types []string) string {
 	return types[0]
 }
 
+// credentialFingerprint 对齐 PHP PluginAccountService::credentialFingerprint：
+// sport/cloud189/picacomic 仅按规范化用户名计算指纹（sport 手机号补 +86），其余按完整凭据。
+func (s *AccountService) credentialFingerprint(pluginCode string, credentials map[string]any) (string, error) {
+	secret := s.cfg.FingerprintSecret()
+	if pluginCode != "sport" && pluginCode != "cloud189" && pluginCode != "picacomic" {
+		return secure.Fingerprint(secret, credentials)
+	}
+	username := strings.ToLower(strings.TrimSpace(str(credentials["username"])))
+	if pluginCode == "sport" && !strings.Contains(username, "@") && !strings.HasPrefix(username, "+86") {
+		username = "+86" + username
+	}
+	return secure.Fingerprint(secret, map[string]any{"username": username})
+}
+
+// RecomputeCredentialFingerprints 依据当前指纹算法重算全部凭据的指纹。
+// 用于指纹算法升级（如新增 sport/cloud189/picacomic 的“仅用户名”特例）后的平滑迁移，
+// 可重复执行：仅更新与重算结果不一致的行，返回更新的行数。
+func (s *AccountService) RecomputeCredentialFingerprints() (int, error) {
+	if _, err := secure.DecodeKey(s.cfg.SecretKey()); err != nil {
+		return 0, nil // 未配置密钥（尚未安装）时跳过
+	}
+	type accountRow struct {
+		ID         int64  `db:"id"`
+		PluginCode string `db:"plugin_code"`
+	}
+	var accounts []accountRow
+	if err := s.store.Read.Select(&accounts, `SELECT id, plugin_code FROM TF_plugin_accounts`); err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, a := range accounts {
+		var cred model.Credential
+		if err := s.store.Read.Get(&cred, `SELECT * FROM TF_plugin_credentials WHERE account_id = ? ORDER BY id DESC LIMIT 1`, a.ID); err != nil {
+			continue
+		}
+		acc := &model.PluginAccount{ID: a.ID, PluginCode: a.PluginCode}
+		credentials, err := s.decryptCredential(acc, &cred)
+		if err != nil {
+			continue // 无法解密的历史凭据跳过，不影响启动
+		}
+		fingerprint, err := s.credentialFingerprint(a.PluginCode, credentials)
+		if err != nil {
+			continue
+		}
+		if fingerprint == cred.Fingerprint {
+			continue
+		}
+		if _, err := s.store.Write.Exec(`UPDATE TF_plugin_credentials SET fingerprint = ? WHERE id = ?`, fingerprint, cred.ID); err != nil {
+			return updated, err
+		}
+		updated++
+	}
+	return updated, nil
+}
+
+// replaceCredentials 对齐 PHP PluginAccountService::replaceCredentials：更新已有账号的凭据，
+// 保留原有签到计划，不新建账号；若指纹已被其他账号占用则拒绝。
+func (s *AccountService) replaceCredentials(userID, accountID int64, pluginCode string, credentials map[string]any, profile *sign.Profile) (map[string]any, error) {
+	credType := "cookie"
+	if plugin, err := s.registry.Get(pluginCode); err == nil {
+		credType = credentialType(plugin.Metadata().CredentialTypes)
+	}
+	fingerprint, err := s.credentialFingerprint(pluginCode, credentials)
+	if err != nil {
+		return nil, respond.NewError("CREDENTIAL_KEY_MISSING", "凭据指纹密钥尚未配置", 500)
+	}
+	var duplicate int
+	if err := s.store.Read.Get(&duplicate, `SELECT COUNT(1) FROM TF_plugin_credentials c
+		JOIN TF_plugin_accounts a ON a.id = c.account_id
+		WHERE a.plugin_code = ? AND c.fingerprint = ? AND a.id <> ? AND a.deleted_at IS NULL`,
+		pluginCode, fingerprint, accountID); err != nil {
+		return nil, respond.Internal("检查凭据失败")
+	}
+	if duplicate > 0 {
+		return nil, respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
+	}
+	var current struct {
+		SettingsJSON *string `db:"settings_json"`
+		NextRunAt    *string `db:"next_run_at"`
+	}
+	if err := s.store.Read.Get(&current, `SELECT settings_json, next_run_at FROM TF_plugin_accounts WHERE id = ?`, accountID); err != nil {
+		return nil, respond.NewError("PLUGIN_ACCOUNT_NOT_FOUND", "平台账号不存在", 404)
+	}
+	seed := pluginCode + ":" + strconv.FormatInt(userID, 10) + ":" + strconv.FormatInt(accountID, 10)
+	settings := normalizeLegacySettings(unmarshalMap(current.SettingsJSON), current.NextRunAt)
+	next := nullableString(nextSchedule(settings, seed))
+	now := database.Now()
+	tx, err := s.store.Write.Beginx()
+	if err != nil {
+		return nil, respond.Internal("更新平台账号失败")
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM TF_plugin_credentials WHERE account_id=? AND credential_type<>?`, accountID, credType); err != nil {
+		return nil, respond.Internal("更新平台账号失败")
+	}
+	if err := s.writeCredential(tx, pluginCode, accountID, credentials); err != nil {
+		return nil, err
+	}
+	displayName := strings.TrimSpace(profile.DisplayName)
+	profileJSON := mustJSON(mergeMaps(profile.Extra, map[string]any{"display_name": profile.DisplayName}))
+	if _, err := tx.Exec(`UPDATE TF_plugin_accounts SET
+		external_user_id=CASE WHEN ?<>'' THEN ? ELSE external_user_id END,
+		display_name=CASE WHEN ?<>'' THEN ? ELSE display_name END,
+		profile_json=?, status='active', last_verified_at=NULL, last_error_code=NULL, last_error_message=NULL,
+		next_run_at=?, updated_at=? WHERE id=?`,
+		strings.TrimSpace(profile.ExternalID), strings.TrimSpace(profile.ExternalID),
+		displayName, truncate(displayName, 191), profileJSON, next, now, accountID); err != nil {
+		return nil, respond.Internal("更新平台账号失败")
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, respond.Internal("更新平台账号失败")
+	}
+	return s.Get(userID, accountID)
+}
+
 func (s *AccountService) writeCredential(tx *sqlx.Tx, pluginCode string, accountID int64, credentials map[string]any) error {
 	key, err := secure.DecodeKey(s.cfg.SecretKey())
 	if err != nil {
@@ -393,7 +534,7 @@ func (s *AccountService) writeCredential(tx *sqlx.Tx, pluginCode string, account
 	if err != nil {
 		return respond.Internal("凭据加密失败")
 	}
-	fingerprint, err := secure.Fingerprint(s.cfg.FingerprintSecret(), credentials)
+	fingerprint, err := s.credentialFingerprint(pluginCode, credentials)
 	if err != nil {
 		return respond.NewError("CREDENTIAL_KEY_MISSING", "凭据指纹密钥尚未配置", 500)
 	}

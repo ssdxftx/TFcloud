@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 )
 
 var pushHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+// serverchanSctpPattern 匹配 Server酱³ 的 Key（形如 sctp{uid}t...），用于选择独立域名。
+var serverchanSctpPattern = regexp.MustCompile(`(?i)^sctp(\d+)t`)
 
 func sendPush(channel, token, title, body string) error {
 	channel = strings.TrimSpace(channel)
@@ -33,9 +37,13 @@ func sendPush(channel, token, title, body string) error {
 			"msgtype": "text", "text": map[string]any{"content": title + "\n" + body},
 		})
 	case "serverchan":
+		// 对齐 PHP：Server酱³ 的 key 形如 sctp{uid}t...，走独立域名；旧版 SCT key 走 sctapi。
+		endpoint := "https://sctapi.ftqq.com/" + url.PathEscape(token) + ".send"
+		if m := serverchanSctpPattern.FindStringSubmatch(token); m != nil {
+			endpoint = "https://" + m[1] + ".push.ft07.com/send/" + url.PathEscape(token) + ".send"
+		}
 		form := url.Values{"title": {title}, "desp": {body}}
-		req, err = http.NewRequest(http.MethodPost, "https://sctapi.ftqq.com/"+url.PathEscape(token)+".send",
-			strings.NewReader(form.Encode()))
+		req, err = http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}

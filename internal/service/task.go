@@ -1189,6 +1189,11 @@ func (s *TaskService) saveRecord(task *model.SignTask, runID int64, rec sign.Rec
 
 func (s *TaskService) present(task *model.SignTask) map[string]any {
 	status := task.Status
+	// 对齐 PHP SignTaskService::present：对外展示时把 partial 归一为 completed，
+	// 但数据库内部状态仍保留 partial 以支持重试与统计。
+	if status == "partial" {
+		status = "completed"
+	}
 	var lastError any
 	if task.LastErrorCode != nil {
 		lastError = map[string]any{"code": *task.LastErrorCode, "message": deref(task.LastErrorMessage)}

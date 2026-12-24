@@ -233,7 +233,8 @@ func (s *AdminService) UpdateUser(id int64, input map[string]any, adminID int64,
 		}
 		return nil, respond.Internal("更新用户失败")
 	}
-	if statusChange != nil && *statusChange == "disabled" {
+	// 对齐 PHP AdminService：管理员降级（角色不再是 admin）或停用时，立即撤销该用户全部会话。
+	if (roleChange != nil && *roleChange != "admin") || (statusChange != nil && *statusChange == "disabled") {
 		if _, err := tx.Exec(`UPDATE TF_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL`, now, id); err != nil {
 			return nil, respond.Internal("更新用户失败")
 		}

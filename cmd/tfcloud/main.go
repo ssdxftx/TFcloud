@@ -127,6 +127,13 @@ func bootstrap() (*app, error) {
 	mail := service.NewMail(store, cfg, settings, log)
 	auth := service.NewAuth(store, cfg, settings, mail)
 	accounts := service.NewAccount(store, cfg, settings, registry)
+	if cfg.IsInstalled() {
+		if updated, err := accounts.RecomputeCredentialFingerprints(); err != nil {
+			log.Warn("重算凭据指纹失败", slog.String("error", err.Error()))
+		} else if updated > 0 {
+			log.Info("已按当前算法重算凭据指纹", slog.Int("updated", updated))
+		}
+	}
 	audit := service.NewAudit(store)
 	tasks := service.NewTask(store, cfg, settings, accounts, registry, audit, mail, log)
 	accounts.SetTaskService(tasks)

@@ -19,6 +19,7 @@ import (
 	"tfcloud/internal/database"
 	"tfcloud/internal/model"
 	"tfcloud/internal/plugins"
+	"tfcloud/internal/secure"
 	"tfcloud/internal/sign"
 )
 
@@ -375,11 +376,14 @@ func TestRecoverStaleSending(t *testing.T) {
 	}
 }
 
-func TestPresentKeepsPartialStatus(t *testing.T) {
+func TestPresentMapsPartialToCompleted(t *testing.T) {
 	svc := &TaskService{}
 	out := svc.present(&model.SignTask{Status: "partial"})
-	if out["status"] != "partial" {
-		t.Fatalf("partial 状态应原样返回，实际 %v", out["status"])
+	if out["status"] != "completed" {
+		t.Fatalf("partial 展示状态应归一为 completed（对齐 PHP），实际 %v", out["status"])
+	}
+	if other := svc.present(&model.SignTask{Status: "succeeded"}); other["status"] != "succeeded" {
+		t.Fatalf("succeeded 应保持原状，实际 %v", other["status"])
 	}
 }
 
@@ -1134,5 +1138,141 @@ func TestLiveHeartbeatSignsPHPOrderedPayload(t *testing.T) {
 	}
 	if gotForm.Get("s") != expectedSign {
 		t.Fatalf("心跳签名未按 PHP 字段顺序计算\nwant %s\ngot  %s", expectedSign, gotForm.Get("s"))
+	}
+}
+
+func TestMailDeleteRecordGuardsAndCascade(t *testing.T) {
+	store := newTestStore(t)
+	svc := &MailService{store: store}
+
+	if err := svc.DeleteRecord(999999); err == nil {
+		t.Fatal("不存在的记录应返回错误")
+	}
+	taskID := insertMailTask(t, store, "mail-del-task", "running")
+	sendingID := insertMailRecord(t, store, taskID, "sending", 0, database.Now())
+	if err := svc.DeleteRecord(sendingID); err == nil {
+		t.Fatal("发送中的记录应禁止删除")
+	}
+	// 把发送中记录改成已发送，再补一条已发送记录，共 3 条；删一条后应回填计数为 2。
+	if _, err := store.Write.Exec(`UPDATE TF_mail_records SET status='sent' WHERE id=?`, sendingID); err != nil {
+		t.Fatal(err)
+	}
+	insertMailRecord(t, store, taskID, "sent", 1, database.Now())
+	secondID := insertMailRecord(t, store, taskID, "sent", 2, database.Now())
+	if err := svc.DeleteRecord(secondID); err != nil {
+		t.Fatalf("删除失败: %v", err)
+	}
+	var total, success int
+	if err := store.Read.Get(&total, `SELECT total_count FROM TF_mail_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Read.Get(&success, `SELECT success_count FROM TF_mail_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || success != 2 {
+		t.Fatalf("任务计数未回填，total=%d success=%d", total, success)
+	}
+}
+
+func TestMailDeleteLastRecordRemovesTaskAndUnlinksEvent(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	svc := &MailService{store: store}
+	taskID := insertMailTask(t, store, "mail-del-last", "succeeded")
+	recID := insertMailRecord(t, store, taskID, "sent", 1, database.Now())
+	now := database.Now()
+	if _, err := store.Write.Exec(`INSERT INTO TF_notification_events(user_id, mail_task_id, event_type, event_key, status, created_at, updated_at)
+		VALUES(?, ?, 'mail', 'evt-1', 'sent', ?, ?)`, userID, taskID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteRecord(recID); err != nil {
+		t.Fatalf("删除失败: %v", err)
+	}
+	var taskCount int
+	if err := store.Read.Get(&taskCount, `SELECT COUNT(1) FROM TF_mail_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if taskCount != 0 {
+		t.Fatalf("删空记录后任务应删除，实际剩 %d", taskCount)
+	}
+	var evStatus string
+	var evTask *int64
+	if err := store.Read.QueryRowx(`SELECT status, mail_task_id FROM TF_notification_events WHERE event_key='evt-1'`).Scan(&evStatus, &evTask); err != nil {
+		t.Fatal(err)
+	}
+	if evStatus != "deleted" || evTask != nil {
+		t.Fatalf("通知事件应标记 deleted 且解绑任务，实际 status=%q task=%v", evStatus, evTask)
+	}
+}
+
+func TestCredentialFingerprintSpecialCase(t *testing.T) {
+	svc := &AccountService{cfg: &config.Config{FingerprintKey: "fp-secret"}}
+	fpA, err := svc.credentialFingerprint("sport", map[string]any{"username": "13800138000", "password": "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fpB, _ := svc.credentialFingerprint("sport", map[string]any{"username": "13800138000", "password": "different"})
+	if fpA != fpB {
+		t.Fatal("sport 指纹应仅依赖用户名（密码不同不应改变指纹）")
+	}
+	want, _ := secure.Fingerprint("fp-secret", map[string]any{"username": "+8613800138000"})
+	if fpA != want {
+		t.Fatalf("sport 手机号应补 +86，得到 %s 期望 %s", fpA, want)
+	}
+	fullA, _ := svc.credentialFingerprint("tieba", map[string]any{"username": "u", "password": "a"})
+	fullB, _ := svc.credentialFingerprint("tieba", map[string]any{"username": "u", "password": "b"})
+	if fullA == fullB {
+		t.Fatal("非特例插件指纹应包含完整凭据（密码不同应改变指纹）")
+	}
+}
+
+func TestRecomputeCredentialFingerprintsMigratesLegacy(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	cfg := &config.Config{AppKey: "base64:" + key, FingerprintKey: "fp-secret", CredentialKeyVersion: 1}
+	svc := NewAccount(store, cfg, nil, sign.NewRegistry(refreshingPlugin{}))
+	now := database.Now()
+	res, err := store.Write.Exec(`INSERT INTO TF_plugin_accounts(user_id, plugin_code, status, created_at, updated_at)
+		VALUES(?, 'sport', 'active', ?, ?)`, userID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountID, _ := res.LastInsertId()
+	creds := map[string]any{"username": "13800138000", "password": "p"}
+	tx, err := store.Write.Beginx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.writeCredential(tx, "sport", accountID, creds); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟旧算法：指纹基于完整凭据
+	legacy, _ := secure.Fingerprint("fp-secret", creds)
+	if _, err := store.Write.Exec(`UPDATE TF_plugin_credentials SET fingerprint=? WHERE account_id=?`, legacy, accountID); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := svc.RecomputeCredentialFingerprints()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 1 {
+		t.Fatalf("应迁移 1 条指纹，实际 %d", updated)
+	}
+	var fp string
+	if err := store.Read.Get(&fp, `SELECT fingerprint FROM TF_plugin_credentials WHERE account_id=?`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := secure.Fingerprint("fp-secret", map[string]any{"username": "+8613800138000"})
+	if fp != want {
+		t.Fatalf("迁移后指纹不正确: got %s want %s", fp, want)
+	}
+	again, err := svc.RecomputeCredentialFingerprints()
+	if err != nil || again != 0 {
+		t.Fatalf("重复执行应幂等（0 条），实际 updated=%d err=%v", again, err)
 	}
 }

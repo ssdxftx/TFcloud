@@ -279,8 +279,56 @@ func (m *MailService) AllRecords(keyword, status, templateCode string, limit, of
 }
 
 func (m *MailService) DeleteRecord(id int64) error {
-	_, err := m.store.Write.Exec(`DELETE FROM TF_mail_records WHERE id = ?`, id)
-	return err
+	// 对齐 PHP MailService::deleteRecord：不存在返回 404、发送中禁止删除，
+	// 删除后回填任务计数；若任务记录清空则解绑通知事件并删除任务，避免孤儿行。
+	var record struct {
+		TaskID *int64 `db:"task_id"`
+		Status string `db:"status"`
+	}
+	if err := m.store.Read.Get(&record, `SELECT task_id, status FROM TF_mail_records WHERE id = ?`, id); err != nil {
+		return respond.NotFound("邮件发送记录不存在")
+	}
+	if record.Status == "sending" {
+		return respond.NewError("MAIL_RECORD_SENDING", "正在发送的邮件不能删除", 409)
+	}
+	tx, err := m.store.Write.Beginx()
+	if err != nil {
+		return respond.Internal("删除邮件记录失败")
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM TF_mail_records WHERE id = ?`, id); err != nil {
+		return respond.Internal("删除邮件记录失败")
+	}
+	if record.TaskID != nil {
+		taskID := *record.TaskID
+		var remaining int
+		if err := tx.Get(&remaining, `SELECT COUNT(1) FROM TF_mail_records WHERE task_id = ?`, taskID); err != nil {
+			return respond.Internal("删除邮件记录失败")
+		}
+		now := database.Now()
+		if remaining == 0 {
+			if _, err := tx.Exec(`UPDATE TF_notification_events SET status='deleted', mail_task_id=NULL, updated_at=?
+				WHERE mail_task_id = ?`, now, taskID); err != nil {
+				return respond.Internal("删除邮件记录失败")
+			}
+			if _, err := tx.Exec(`DELETE FROM TF_mail_tasks WHERE id = ?`, taskID); err != nil {
+				return respond.Internal("删除邮件记录失败")
+			}
+		} else {
+			var success, failed int
+			if err := tx.Get(&success, `SELECT COUNT(1) FROM TF_mail_records WHERE task_id = ? AND status = 'sent'`, taskID); err != nil {
+				return respond.Internal("删除邮件记录失败")
+			}
+			if err := tx.Get(&failed, `SELECT COUNT(1) FROM TF_mail_records WHERE task_id = ? AND status = 'failed'`, taskID); err != nil {
+				return respond.Internal("删除邮件记录失败")
+			}
+			if _, err := tx.Exec(`UPDATE TF_mail_tasks SET total_count=?, success_count=?, failed_count=?, updated_at=?
+				WHERE id = ?`, remaining, success, failed, now, taskID); err != nil {
+				return respond.Internal("删除邮件记录失败")
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func (m *MailService) Compose(input map[string]any, adminID int64) (map[string]any, error) {
