@@ -3,6 +3,7 @@ package sign
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -68,6 +69,11 @@ func TestCheckRedirectRejectsInsecureAndPrivateTargets(t *testing.T) {
 }
 
 func TestCheckRedirectAllowsSameHostGet(t *testing.T) {
+	oldLookup := lookupRedirectIPs
+	lookupRedirectIPs = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+	}
+	t.Cleanup(func() { lookupRedirectIPs = oldLookup })
 	via := []*http.Request{newTestRequest(t, "GET", "https://a.example/x")}
 	if err := checkRedirect(newTestRequest(t, "GET", "https://a.example/y"), via); err != nil {
 		t.Fatalf("同主机 GET 应允许: %v", err)
@@ -93,7 +99,7 @@ func TestDefaultClientDoesNotFollowRedirect(t *testing.T) {
 	}))
 	defer target.Close()
 
-	resp, err := NewHTTP().Get(context.Background(), target.URL+"/start", RequestOptions{})
+	resp, err := NewHTTPWithPrivateEndpoints().Get(context.Background(), target.URL+"/start", RequestOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

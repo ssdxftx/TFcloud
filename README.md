@@ -10,7 +10,7 @@
 
 [![构建镜像](https://github.com/ssdxftx/TFcloud/actions/workflows/docker-image.yml/badge.svg)](https://github.com/ssdxftx/TFcloud/actions/workflows/docker-image.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.21%2B-00ADD8.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8.svg)](https://go.dev/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
 
 <!-- badge 指向本仓库；fork 后把 ssdxftx 换成自己的用户名 -->
@@ -92,7 +92,7 @@
 
 | 维度 | 原版 | 本版 |
 |---|---|---|
-| 后端语言 | PHP 8.4 + Webman | **Go 1.21+（net/http + chi）** |
+| 后端语言 | PHP 8.4 + Webman | **Go 1.25+（net/http + chi）** |
 | 数据库 | MySQL 8（外置） | **SQLite（内嵌，WAL）** |
 | 依赖 | PHP 扩展 + Composer + MySQL + Nginx | **无**（静态二进制） |
 | 常驻进程 | 7 个 Workerman 进程 | 1 进程内 goroutine 池 |
@@ -154,7 +154,7 @@
 |---|---|
 | Docker（推荐） | Docker 20+ 与 Docker Compose v2；架构 amd64 / arm64 |
 | 裸机 | Linux（amd64/arm64），无需任何运行时（静态二进制） |
-| 源码构建 | Go 1.21+、Node 22+、pnpm 10+ |
+| 源码构建 | Go 1.25+、Node 22+、pnpm 10+ |
 
 服务器最低配置：**1 核 / 512MB 内存 / 200MB 磁盘**（SQLite 与日志都很轻）；推荐 1 核 1G。
 系统时间要准确（签到时间依赖本地时区，容器默认 `TZ=Asia/Shanghai`）。
@@ -217,7 +217,7 @@ curl -s http://127.0.0.1:8787/health/live    # {"status":"ok"}
 curl -s http://127.0.0.1:8787/health/ready   # {"status":"ready","installed":false}
 ```
 
-`installed:false` 表示还没安装，去浏览器打开 `http://服务器IP:8787/install`。
+`installed:false` 表示还没安装。服务默认只监听本机，请在服务器上通过 SSH 隧道访问 `http://127.0.0.1:8787/install`。
 
 #### ⑤ 安装
 
@@ -254,7 +254,7 @@ docker run -d --name tfcloud --restart unless-stopped \
 | 标签 | 含义 |
 |---|---|
 | `latest` | 默认分支最新构建 |
-| `v1.2.3` / `1.2` | 打 `v*` 标签时生成 |
+| `v2.0.0` / `2.0` | 打 `v*` 标签时生成（当前版本 2.0.0） |
 | `sha-abc1234` | 某次提交 |
 
 > 私有仓库拉取前先 `docker login ghcr.io -u <用户名> -p <TOKEN>`。
@@ -267,17 +267,27 @@ docker run -d --name tfcloud --restart unless-stopped \
 
 #### ① 构建或获取二进制
 
+GitHub Release 会随 `v*` 标签提供：
+
+- `tfcloud-linux-amd64.tar.gz`
+- `tfcloud-linux-arm64.tar.gz`
+- `SHA256SUMS`
+
+压缩包内包含 `tfcloud`、`VERSION`、`README.md`、`LICENSE`、`NOTICE`，解压后执行 `./tfcloud serve`。请将 `VERSION` 放在二进制同目录，供版本展示和更新检查使用。
+
 ```bash
-# 在本地/其它机器上交叉编译
+# 在本地/其它机器上先构建前端，再交叉编译单二进制
+cd ui && pnpm install --frozen-lockfile && pnpm build && cd ..
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags="-s -w" -o tfcloud ./cmd/tfcloud
+  go build -tags embedui -trimpath -ldflags="-s -w" -o tfcloud ./cmd/tfcloud
 
 # 传到服务器
 scp tfcloud root@server:/usr/local/bin/tfcloud
 chmod +x /usr/local/bin/tfcloud
 ```
 
-也可以在有 Node 的机器上先 `make build`（会顺带构建前端并 embed 进二进制）。
+也可以直接 `make build`（会先构建前端，再用 `-tags embedui` 嵌入二进制）。
+`-tags embedui` 不能省略，否则二进制只带 API，页面需要另外提供 `StaticDist`。
 
 #### ② 建用户与目录
 
@@ -380,7 +390,7 @@ server {
     ssl_certificate     /etc/letsencrypt/live/sign.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/sign.example.com/privkey.pem;
 
-    client_max_body_size 8m;
+    client_max_body_size 4m;
 
     location / {
         proxy_pass http://127.0.0.1:8787;
@@ -438,13 +448,20 @@ systemctl start tfcloud
 
 #### 备份
 
+完整备份必须覆盖 `tfcloud.db`（连同 `-wal`/`-shm` 或在线快照）、`.env`、`installed.json` 和 `uploads/`，
+并加密保存（其中包含 `APP_KEY` 与平台凭据）。
+
 ```bash
-# 在线备份（推荐，不停服）
+# 方式一：停服后打包整个数据目录，最稳妥
+docker compose down
+tar czf tfcloud-$(date +%F).tar.gz -C /opt/tfcloud data
+docker compose up -d
+
+# 方式二：在线生成 SQLite 快照（宿主机需安装 sqlite3），再保存密钥与上传目录
 sqlite3 /opt/tfcloud/data/tfcloud.db \
   "VACUUM INTO '/opt/tfcloud/data/backup-$(date +%F).db'"
-
-# 或者直接打包整个数据目录（含 .env 密钥，务必加密保存）
-tar czf tfcloud-$(date +%F).tar.gz -C /opt/tfcloud data
+sqlite3 /opt/tfcloud/data/backup-$(date +%F).db "PRAGMA integrity_check;"
+cp /opt/tfcloud/data/.env /opt/tfcloud/data/installed.json /opt/tfcloud/data/backup-$(date +%F)/
 ```
 
 #### 恢复
@@ -452,10 +469,16 @@ tar czf tfcloud-$(date +%F).tar.gz -C /opt/tfcloud data
 ```bash
 docker compose down
 mv data data.bak
-mkdir data && cp backup-2026-10-26.db data/tfcloud.db
-# 把原 data/.env 与 installed.json 一并放回，否则 APP_KEY 变了凭据无法解密
+mkdir data
+cp backup-2026-10-26.db data/tfcloud.db
+cp data.bak/.env data.bak/installed.json data/
+cp -a data.bak/uploads data/
 docker compose up -d
 ```
+
+如果使用的是完整目录归档，停服后执行
+`mv data data.bak && tar xzf tfcloud-2026-10-26.tar.gz -C /opt/tfcloud && docker compose up -d`，
+然后再检查 `PRAGMA integrity_check` 与页面登录。
 
 > ⚠️ `APP_KEY` 是凭据加密的根密钥。**丢了它，所有平台凭据都要重新授权**。
 > 备份时务必把 `data/.env` 一起保存到安全的地方。
@@ -476,12 +499,12 @@ rm -rf /opt/tfcloud          # 数据在这，想保留就先备份 data/
 
 ## 六、安装向导
 
-访问 `http://你的域名/install`。首次安装需要一个一次性令牌：容器启动日志里的 `install_token`，或数据目录下的 `data/install.token`。四步：
+访问 `http://你的域名/install`。首次安装需要一个一次性令牌：数据目录下的 `data/install.token`（启动日志只提示文件位置，不打印令牌）。四步：
 
 | 步骤 | 内容 | 说明 |
 |---|---|---|
 | ① 环境检测 | 数据目录可写、SQLite 版本、磁盘余量、是否重复安装 | 全部通过才能下一步 |
-| 安装令牌 | 启动日志或 `data/install.token` | 防止未安装实例被抢先接管 |
+| 安装令牌 | `data/install.token` | 防止未安装实例被抢先接管 |
 | ② 存储与运行 | 内嵌数据库说明 + 「检测存储」按钮 | 会写一个探针文件并读磁盘，不动业务数据 |
 | ③ 站点与管理员 | 站点地址、管理员账号密码、Secure Cookie | 站点地址填最终 HTTPS 域名 |
 | ④ 完成 | 自动生成 `APP_KEY` / 指纹密钥并写入 `data/.env` | **无需重启**，配置即时生效 |
@@ -695,8 +718,8 @@ authorization ──querySpecToken──> 一次性 SSO 票据 ──tyrzLogin�
 | `APP_KEY` | 安装时生成 | **凭据加密根密钥，32 字节**（`base64:` 前缀亦可） |
 | `CREDENTIAL_FINGERPRINT_KEY` | 安装时生成 | 凭据指纹 HMAC 密钥 |
 | `CREDENTIAL_KEY_VERSION` | `1` | 密钥版本号，轮换时递增 |
-| `SESSION_SECURE` | 按站点地址推断 | HTTPS 下必须为 `true` |
-| `CORS_ALLOWED_ORIGINS` | 空 | 同源部署留空；分离部署填逗号分隔的源 |
+| `SESSION_SECURE` | `APP_ENV=production` 时为 `true` | HTTPS 部署必须为 `true`；本机 HTTP 调试才显式设 `false` |
+| `CORS_ALLOWED_ORIGINS` | 空 | 同源部署留空；浏览器管理端必须与 API 同源（Cookie+CSRF），此项仅用于无 Cookie 的接口客户端 |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | 允许提供 `X-Forwarded-For` 等转发头的代理网段；Docker 内 Nginx 反代时按实际网关配置 |
 | `SIGN_WORKER_ENABLED` | `true` | 是否启用签到 Worker |
 | `SIGN_WORKER_COUNT` | CPU/2，上限 8 | 签到并发数 |
@@ -826,7 +849,7 @@ DELETE FROM TF_sign_tasks WHERE created_at < date('now','-90 day');
 | 错误码 | 含义 |
 |---|---|
 | `INSTALL_REQUIRED` | 未安装，前端会自动跳 `/install` |
-| `INSTALL_TOKEN_INVALID` | 安装令牌不正确，见启动日志或 `data/install.token` |
+| `INSTALL_TOKEN_INVALID` | 安装令牌不正确，见 `data/install.token` 或启动日志中的文件路径提示 |
 | `INSTALL_INCONSISTENT` | 数据库已有管理员但安装标记缺失，需要命令行恢复 |
 | `UNAUTHENTICATED` / `AUTH_INVALID_CREDENTIALS` | 未登录 / 账号密码错误 |
 | `AUTH_ACCOUNT_LOCKED` | 同一账号连续失败次数过多，15 分钟内暂停密码登录 |
@@ -952,7 +975,14 @@ cd ui && pnpm typecheck
 
 ### CI
 
-`.github/workflows/docker-image.yml`：`test`（vet + 单测 + 类型）→ `build`（buildx 多架构推 GHCR）→ `smoke`（拉起镜像验首页与接口）。
+`.github/workflows/docker-image.yml`：
+
+- `test`：Go vet、单元测试、前端类型检查与构建。
+- `build`：Docker Buildx 构建 Linux amd64/arm64 镜像并推送 GHCR（配置 Docker Hub 凭据时同步推送）。
+- `go-package`：构建 Linux amd64/arm64 静态 Go 二进制压缩包，生成 `SHA256SUMS` 并上传 Actions Artifact。
+- `release`：`v*` 标签触发时把 Go 包附加到 GitHub Release。
+- `smoke`：拉起 amd64 镜像，验证健康检查、首页与安装/站点接口。
+
 PR 只构建不推送；每周一定时重建一次以获取基础镜像安全更新。
 
 ---

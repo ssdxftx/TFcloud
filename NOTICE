@@ -1,16 +1,22 @@
 天方云签 · TFcloud（Go 重构版）
 Copyright (C) 龙辉（longfie）<https://www.yunsign.net/>
 
-本程序是 longfie/TFcloud 的衍生作品，依据 GNU Affero General Public License v3.0 发布。
+本程序是 longfie/TFcloud 的衍生作品，依据 GNU Affero General Public License
+v3.0 或更高版本（AGPL-3.0-or-later）发布。完整条款见根目录 LICENSE。
 原始项目：https://github.com/longfie/TFcloud
 
-后端由 PHP 8.4 + Webman + MySQL 重写为 Go + 内嵌 SQLite；
-前端 React 界面来自原项目，遵循同一许可。
+许可证边界：
+- 除下列第三方代码外，本仓库的原创业务代码和文档按 AGPL-3.0-or-later 发布。
+- `ui/` 中源自第一版前端（Copyright (c) 2024 bietiaop）的原始代码按 MIT
+  许可证发布，原文见 ui/LICENSE 与 licenses/MIT-bietiaop.txt。本仓库对
+  该前端的修改以及包含后端的整体分发仍按 AGPL-3.0-or-later 发布；MIT
+  声明继续适用于其覆盖的部分。
+- 插件协议和第三方代码继续遵循各自许可证：
 
 插件协议的第三方来源：
 - Zepp Life（mimotion, TonyJiangWJ）见 internal/plugins/sport.go 注释
 - 天翼云盘（cloud189-sdk, wes-lin）
-- 哔咔漫画（picacomic-api, LGPL-3.0）
+- 哔咔漫画（picacomic-api, LGPL-3.0），全文见 licenses/LGPL-3.0.txt
 - 赛马娘、Yamibo、V2EX 签到逻辑参考 jckling/Daily-Bonus（MIT）
 - 移动云盘签到与设备指纹协议参考 3238614968/caiyun（MIT），
   见 internal/caiyun/README.md 与 internal/caiyun/testdata/official_codec_vectors.json

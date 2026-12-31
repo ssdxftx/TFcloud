@@ -40,14 +40,14 @@ func (p *Picacomic) CredentialRules() []sign.CredentialRule {
 
 func (p *Picacomic) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *Picacomic) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
-	profile, _, err := p.ValidateAccountWithRefresh(creds)
+func (p *Picacomic) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
+	profile, _, err := p.ValidateAccountWithRefresh(ctx, creds)
 	return profile, err
 }
 
-func (p *Picacomic) ValidateAccountWithRefresh(creds map[string]any) (*sign.Profile, map[string]any, error) {
+func (p *Picacomic) ValidateAccountWithRefresh(ctx context.Context, creds map[string]any) (*sign.Profile, map[string]any, error) {
 	c := &picaClient{http: p.http, creds: cloneMap(creds)}
-	session, err := c.authenticate(context.Background())
+	session, err := c.authenticate(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -152,13 +152,13 @@ func (c *picaClient) apiRequest(ctx context.Context, method, relative string, bo
 	if !success {
 		message := firstText(resp.JSON["message"], resp.JSON["detail"], "请求失败")
 		if loginRequest {
-			return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "哔咔账号或密码不正确："+message, 422)
+			return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "哔咔账号或密码不正确", 422)
 		}
 		lower := strings.ToLower(message)
 		if strings.Contains(lower, "token") || strings.Contains(lower, "unauthorized") || strings.Contains(message, "登录") {
 			return nil, sign.Fail("PICACOMIC_UNAUTHORIZED", "哔咔登录令牌无效", 401)
 		}
-		return nil, sign.Fail("PICACOMIC_API_ERROR", "哔咔请求失败："+message, 502)
+		return nil, sign.Fail("PICACOMIC_API_ERROR", "哔咔请求失败，请稍后重试", 502)
 	}
 	out := sign.Map(resp.JSON["data"])
 	if out == nil {

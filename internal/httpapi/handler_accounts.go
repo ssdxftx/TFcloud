@@ -62,7 +62,7 @@ func (s *Server) platformPassword(w http.ResponseWriter, r *http.Request) {
 		"credentials": credentials,
 		"settings":    payload["settings"],
 	}
-	account, err := s.Accounts.Create(userID(r), input)
+	account, err := s.Accounts.Create(r.Context(), userID(r), input)
 	if err != nil {
 		respond.Fail(w, r, err)
 		return
@@ -130,7 +130,7 @@ func (s *Server) accountsStore(w http.ResponseWriter, r *http.Request) {
 		respond.Fail(w, r, err)
 		return
 	}
-	out, err := s.Accounts.Create(userID(r), payload)
+	out, err := s.Accounts.Create(r.Context(), userID(r), payload)
 	if err != nil {
 		respond.Fail(w, r, err)
 		return
@@ -165,7 +165,7 @@ func (s *Server) accountsUpdate(w http.ResponseWriter, r *http.Request) {
 		respond.Fail(w, r, err)
 		return
 	}
-	out, err := s.Accounts.Update(userID(r), id, payload)
+	out, err := s.Accounts.Update(r.Context(), userID(r), id, payload)
 	if err != nil {
 		respond.Fail(w, r, err)
 		return

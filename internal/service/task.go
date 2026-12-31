@@ -24,7 +24,7 @@ const (
 	QueueTiebaRetry   = "tieba_retry"
 	QueueBilibiliLive = "bilibili_live"
 	MaxAttempts       = 24
-	MaxTiebaAttempts  = 65535
+	MaxTiebaAttempts  = 24
 )
 
 type TaskService struct {
@@ -59,7 +59,7 @@ func (s *TaskService) Create(userID, accountID int64, action, triggerType, sched
 	if err != nil {
 		return nil, err
 	}
-	if acc.Status != "active" && acc.Status != "pending_verification" {
+	if acc.Status != "active" {
 		return nil, respond.NewError("PLUGIN_ACCOUNT_DISABLED", "插件账号未启用", 409)
 	}
 	plugin, err := s.registry.Get(acc.PluginCode)
@@ -352,13 +352,26 @@ func (s *TaskService) Cancel(userID int64, taskNo string) (map[string]any, error
 		return nil, respond.NewError("TASK_NOT_CANCELLABLE", "当前任务状态不能取消", 409)
 	}
 	now := database.Now()
-	res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status='cancelled', finished_at=?, locked_at=NULL, locked_by=NULL, updated_at=?
+	tx, err := s.store.Write.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`UPDATE TF_sign_tasks SET status='cancelled', finished_at=?, locked_at=NULL, locked_by=NULL, updated_at=?
 		WHERE id=? AND status IN ('pending','retrying','running')`, now, now, task.ID)
 	if err != nil {
 		return nil, err
 	}
 	if affected, _ := res.RowsAffected(); affected == 0 {
 		return nil, respond.NewError("TASK_NOT_CANCELLABLE", "任务状态已变化，无法取消", 409)
+	}
+	if _, err := tx.Exec(`UPDATE TF_sign_runs SET status='cancelled', failed_count=MAX(failed_count,1),
+		error_code='TASK_CANCELLED', error_message='任务已取消',
+		finished_at=COALESCE(finished_at, ?) WHERE task_id=? AND status='running'`, now, task.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	s.cancelRun(task.ID)
 	return s.Show(userID, taskNo)
@@ -377,7 +390,7 @@ func (s *TaskService) FullRerun(userID int64, taskNo string) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	if acc.Status != "active" && acc.Status != "pending_verification" {
+	if acc.Status != "active" {
 		return nil, respond.NewError("PLUGIN_ACCOUNT_DISABLED", "插件账号未启用，不能重新执行", 409)
 	}
 	plugin, err := s.registry.Get(source.PluginCode)
@@ -429,7 +442,7 @@ func (s *TaskService) DispatchDue(limit int) int {
 	rows := []model.PluginAccount{}
 	err := s.store.Read.Select(&rows, `SELECT a.* FROM TF_plugin_accounts a
 		JOIN TF_users u ON u.id = a.user_id
-		WHERE a.status IN ('active','pending_verification') AND a.deleted_at IS NULL
+		WHERE a.status = 'active' AND a.deleted_at IS NULL
 		  AND u.status = 'active'
 		  AND a.next_run_at IS NOT NULL AND a.next_run_at <= ?
 		ORDER BY a.next_run_at, a.id LIMIT ?`, database.Now(), limit)
@@ -507,7 +520,8 @@ func (s *TaskService) RequeueFailedToday(limit int) int {
 		JOIN TF_plugin_accounts a ON a.id=t.account_id
 		WHERE t.plugin_code='tieba' AND t.schedule_date=?
 		  AND t.status IN ('failed','partial')
-		  AND a.status IN ('active','pending_verification') AND a.deleted_at IS NULL
+		  AND t.attempts < t.max_attempts
+		  AND a.status = 'active' AND a.deleted_at IS NULL
 		ORDER BY t.id LIMIT ?`, time.Now().Format("2006-01-02"), limit); err != nil {
 		return 0
 	}
@@ -532,13 +546,14 @@ func (s *TaskService) RequeueFailedToday(limit int) int {
 			summary["request_failed_date"] = time.Now().Format("2006-01-02")
 		}
 		now := database.Now()
+		availableAt := database.Ts(time.Now().Add(time.Duration(retryDelaySeconds(task.Attempts)) * time.Second))
 		maxAttempts := extendedAttemptLimit(task.Attempts, task.MaxAttempts)
 		res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status='retrying', max_attempts=?,
 			summary_json=?, last_error_code='UPSTREAM_REQUEST_FAILED',
 			last_error_message='第三方平台请求失败，已进入贴吧自动补签队列',
 			available_at=?, finished_at=NULL, locked_at=NULL, locked_by=NULL, updated_at=?
 			WHERE id=? AND status IN ('failed','partial')`,
-			maxAttempts, mustJSON(summary), now, now, task.ID)
+			maxAttempts, mustJSON(summary), availableAt, now, task.ID)
 		if err != nil {
 			continue
 		}
@@ -568,10 +583,10 @@ func (s *TaskService) RequeueFailedEvening(limit int) int {
 	}{}
 	if err := s.store.Read.Select(&rows, `SELECT t.id, t.attempts FROM TF_sign_tasks t
 		JOIN TF_plugin_accounts a ON a.id=t.account_id
-		WHERE t.schedule_date=? AND t.status='failed'
+		WHERE t.schedule_date=? AND t.status='failed' AND t.plugin_code<>'tieba'
 		  AND t.max_attempts=? AND t.attempts>=t.max_attempts
 		  AND (t.last_error_code IS NULL OR t.last_error_code NOT IN ('PLUGIN_CREDENTIAL_EXPIRED','PLUGIN_CREDENTIAL_INVALID'))
-		  AND a.status IN ('active','pending_verification') AND a.deleted_at IS NULL
+		  AND a.status = 'active' AND a.deleted_at IS NULL
 		ORDER BY t.id LIMIT ?`, time.Now().Format("2006-01-02"), MaxAttempts, limit); err != nil {
 		return 0
 	}
@@ -603,6 +618,7 @@ func (s *TaskService) Claim(workerID, queue string) (*model.SignTask, bool) {
 			locked_at=?, locked_by=?, started_at=COALESCE(started_at, ?), updated_at=?
 			WHERE id = (SELECT id FROM TF_sign_tasks
 				WHERE status='retrying' AND plugin_code='tieba' AND last_error_code='UPSTREAM_REQUEST_FAILED'
+				  AND attempts < max_attempts
 				  AND (available_at IS NULL OR available_at <= ?)
 				ORDER BY priority DESC, id LIMIT 1)
 			RETURNING id`, now, workerID, now, now, now)
@@ -656,6 +672,14 @@ func (s *TaskService) Claim(workerID, queue string) (*model.SignTask, bool) {
 func (s *TaskService) ExecuteTask(ctx context.Context, task *model.SignTask, workerID string) {
 	ctx, done := s.registerRunCancel(ctx, task.ID)
 	defer done()
+	var runID int64
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logger.Error("task worker panic",
+				slog.Int64("task", task.ID), slog.Int64("run", runID), slog.Any("panic", rec))
+			s.failTask(task, runID, sign.Fail("TASK_WORKER_PANIC", "任务执行异常，请稍后重试", 500), time.Now())
+		}
+	}()
 	var currentStatus string
 	if err := s.store.Read.Get(&currentStatus, `SELECT status FROM TF_sign_tasks WHERE id=?`, task.ID); err != nil || currentStatus != "running" {
 		return
@@ -676,7 +700,7 @@ func (s *TaskService) ExecuteTask(ctx context.Context, task *model.SignTask, wor
 		s.failTask(task, 0, sign.Fail("TASK_RUN_CREATE_FAILED", "创建执行记录失败", 500), started)
 		return
 	}
-	runID, _ := res.LastInsertId()
+	runID, _ = res.LastInsertId()
 
 	var ownerStatus string
 	if err := s.store.Read.Get(&ownerStatus, `SELECT status FROM TF_users WHERE id = ?`, task.UserID); err != nil || ownerStatus != "active" {
@@ -689,7 +713,7 @@ func (s *TaskService) ExecuteTask(ctx context.Context, task *model.SignTask, wor
 		s.failTask(task, runID, err, started)
 		return
 	}
-	if acc.Status != "active" && acc.Status != "pending_verification" {
+	if acc.Status != "active" {
 		s.failTask(task, runID, respond.NewError("PLUGIN_ACCOUNT_DISABLED", "插件账号当前不可执行", 409), started)
 		return
 	}
@@ -699,7 +723,7 @@ func (s *TaskService) ExecuteTask(ctx context.Context, task *model.SignTask, wor
 		return
 	}
 	if refreshing, ok := plugin.(sign.RefreshingValidator); ok {
-		_, refreshed, err := refreshing.ValidateAccountWithRefresh(credentials)
+		_, refreshed, err := refreshing.ValidateAccountWithRefresh(ctx, credentials)
 		if err != nil {
 			s.failTask(task, runID, err, started)
 			return
@@ -820,12 +844,6 @@ func (s *TaskService) completeTask(task *model.SignTask, runID int64, plugin sig
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`UPDATE TF_sign_runs SET status=?, total_count=?, success_count=?, already_count=?,
-		skipped_count=?, failed_count=?, error_code=?, error_message=?, summary_json=?, finished_at=?, duration_ms=?
-		WHERE id=?`, runStatus, counts["total"], counts["success"], counts["already"], counts["skipped"],
-		counts["failed"], errCode, errMessage, mustJSON(summary), finishedAt, duration, runID); err != nil {
-		return
-	}
 	var finished any
 	if taskStatus != "retrying" {
 		finished = finishedAt
@@ -842,6 +860,12 @@ func (s *TaskService) completeTask(task *model.SignTask, runID int64, plugin sig
 	if affected, _ := res.RowsAffected(); affected != 1 {
 		s.logger.Warn("task finalization skipped: lock lost", slog.String("task", task.TaskNo))
 		s.markRunLockLost(tx, runID)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE TF_sign_runs SET status=?, total_count=?, success_count=?, already_count=?,
+		skipped_count=?, failed_count=?, error_code=?, error_message=?, summary_json=?, finished_at=?, duration_ms=?
+		WHERE id=? AND status='running'`, runStatus, counts["total"], counts["success"], counts["already"], counts["skipped"],
+		counts["failed"], errCode, errMessage, mustJSON(summary), finishedAt, duration, runID); err != nil {
 		return
 	}
 
@@ -928,7 +952,7 @@ func mergeRetryCounts(task *model.SignTask, run map[string]int) (map[string]int,
 
 func (s *TaskService) failTask(task *model.SignTask, runID int64, execErr error, started time.Time) {
 	code := "PLUGIN_EXECUTION_FAILED"
-	message := execErr.Error()
+	message := "插件执行失败，请稍后重试"
 	var apiErr *respond.APIError
 	var signErr *sign.Error
 	switch {
@@ -938,6 +962,9 @@ func (s *TaskService) failTask(task *model.SignTask, runID int64, execErr error,
 	case errors.As(execErr, &signErr):
 		code = signErr.Code
 		message = signErr.Message
+	default:
+		s.logger.Error("plugin execution failed",
+			slog.Int64("task", task.ID), slog.String("error", execErr.Error()))
 	}
 	message = RedactString(truncate(message, 500))
 	credentialExpired := isCredentialFailureCode(code)
@@ -966,11 +993,6 @@ func (s *TaskService) failTask(task *model.SignTask, runID int64, execErr error,
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if runID > 0 {
-		_, _ = tx.Exec(`UPDATE TF_sign_runs SET status='failed', failed_count=1, error_code=?, error_message=?,
-			exception_class=?, finished_at=?, duration_ms=? WHERE id=?`,
-			code, message, reflectType(execErr), finishedAt, duration, runID)
-	}
 	var finished any
 	if nextStatus != "retrying" {
 		finished = finishedAt
@@ -986,6 +1008,13 @@ func (s *TaskService) failTask(task *model.SignTask, runID int64, execErr error,
 		s.logger.Warn("task failure skipped: lock lost", slog.String("task", task.TaskNo))
 		s.markRunLockLost(tx, runID)
 		return
+	}
+	if runID > 0 {
+		if _, err := tx.Exec(`UPDATE TF_sign_runs SET status='failed', failed_count=1, error_code=?, error_message=?,
+			exception_class=?, finished_at=?, duration_ms=? WHERE id=? AND status='running'`,
+			code, message, reflectType(execErr), finishedAt, duration, runID); err != nil {
+			return
+		}
 	}
 
 	accountErr := any(code)
@@ -1006,9 +1035,19 @@ func (s *TaskService) markRunLockLost(tx *sqlx.Tx, runID int64) {
 	if runID <= 0 || tx == nil {
 		return
 	}
-	_, _ = tx.Exec(`UPDATE TF_sign_runs SET status='failed', failed_count=MAX(failed_count,1),
-		error_code='TASK_LOCK_LOST', error_message='任务锁已失效，本次执行结果未写入任务', finished_at=?, updated_at=?
-		WHERE id=? AND status='running'`, database.Now(), database.Now(), runID)
+	var taskStatus string
+	_ = tx.Get(&taskStatus, `SELECT t.status FROM TF_sign_runs r
+		JOIN TF_sign_tasks t ON t.id = r.task_id WHERE r.id = ?`, runID)
+	now := database.Now()
+	if taskStatus == "cancelled" {
+		_, _ = tx.Exec(`UPDATE TF_sign_runs SET status='cancelled', failed_count=MAX(failed_count,1),
+			error_code='TASK_CANCELLED', error_message='任务已取消，本次执行结果未写入任务', finished_at=?
+			WHERE id=? AND status='running'`, now, runID)
+	} else {
+		_, _ = tx.Exec(`UPDATE TF_sign_runs SET status='failed', failed_count=MAX(failed_count,1),
+			error_code='TASK_LOCK_LOST', error_message='任务锁已失效，本次执行结果未写入任务', finished_at=?
+			WHERE id=? AND status='running'`, now, runID)
+	}
 	_ = tx.Commit()
 }
 
@@ -1037,6 +1076,17 @@ func (s *TaskService) cancelRun(taskID int64) {
 	s.runMu.Unlock()
 	if entry != nil {
 		entry.cancel()
+	}
+}
+
+// CancelUserRuns 取消指定用户当前正在执行的签到/直播任务。
+func (s *TaskService) CancelUserRuns(userID int64) {
+	var ids []int64
+	if err := s.store.Read.Select(&ids, `SELECT id FROM TF_sign_tasks WHERE user_id=? AND status='running'`, userID); err != nil {
+		return
+	}
+	for _, id := range ids {
+		s.cancelRun(id)
 	}
 }
 
@@ -1088,20 +1138,32 @@ func (s *TaskService) RecoverStale(timeoutSeconds, limit int) int {
 		} else {
 			finished = now
 		}
-		res, err := s.store.Write.Exec(`UPDATE TF_sign_tasks SET status=?, max_attempts=?, available_at=?,
+		tx, err := s.store.Write.Beginx()
+		if err != nil {
+			continue
+		}
+		res, err := tx.Exec(`UPDATE TF_sign_tasks SET status=?, max_attempts=?, available_at=?,
 			locked_at=NULL, locked_by=NULL, last_error_code='WORKER_TIMEOUT',
 			last_error_message='执行进程超时或已退出', finished_at=?, updated_at=?
 			WHERE id=? AND status='running' AND locked_at=?`,
 			status, maxAttempts, availableAt, finished, now, task.ID, task.LockedAt)
 		if err != nil {
+			_ = tx.Rollback()
 			continue
 		}
 		if affected, _ := res.RowsAffected(); affected != 1 {
+			_ = tx.Rollback()
 			continue
 		}
-		_, _ = s.store.Write.Exec(`UPDATE TF_sign_runs SET status='failed', failed_count=MAX(failed_count,1),
+		if _, err := tx.Exec(`UPDATE TF_sign_runs SET status='failed', failed_count=MAX(failed_count,1),
 			error_code='WORKER_TIMEOUT', error_message='执行进程超时或已退出', finished_at=? 
-			WHERE task_id=? AND status='running'`, now, task.ID)
+			WHERE task_id=? AND status='running'`, now, task.ID); err != nil {
+			_ = tx.Rollback()
+			continue
+		}
+		if err := tx.Commit(); err != nil {
+			continue
+		}
 		recovered++
 	}
 	return recovered

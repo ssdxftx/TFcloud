@@ -559,6 +559,20 @@ func liveActionResponse(resp *sign.Response, err error, action string) error {
 
 // RunSession 执行一次完整的挂机任务（由 live worker 调用）。
 func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, workerID string) {
+	var runID int64
+	var sessionID int64
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logger.Error("live worker panic",
+				slog.Int64("task", task.ID), slog.Any("panic", rec))
+			var sid *int64
+			if sessionID > 0 {
+				sid = &sessionID
+			}
+			s.finish(task, sid, runID, "failed", 0, 0, 0, 1, "LIVE_WORKER_PANIC", "直播任务执行异常，请稍后重试",
+				map[string]any{"rooms_failed": 1, "worker_panic": true})
+		}
+	}()
 	if s.tasks != nil {
 		var done func()
 		ctx, done = s.tasks.registerRunCancel(ctx, task.ID)
@@ -579,7 +593,7 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "PLUGIN_ACCOUNT_DISABLED", err.Error())
 		return
 	}
-	if acc.Status != "active" && acc.Status != "pending_verification" {
+	if acc.Status != "active" {
 		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "PLUGIN_ACCOUNT_DISABLED", "插件账号当前不可执行")
 		return
 	}
@@ -634,7 +648,7 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 		return
 	}
 
-	runID, err := s.startRun(task, workerID, started)
+	runID, err = s.startRun(task, workerID, started)
 	if err != nil {
 		s.logger.Error("create live run failed", slog.String("error", err.Error()))
 		s.finish(task, nil, 0, "failed", 0, 0, 0, 1, "LIVE_RUN_CREATE_FAILED", "创建直播执行记录失败")
@@ -642,7 +656,6 @@ func (s *LiveService) RunSession(ctx context.Context, task *model.SignTask, work
 	}
 
 	active, adopted := s.activeSession(task.ID)
-	var sessionID int64
 	var sessionExpires time.Time
 	progress := map[int64]liveRoomProgress{}
 	if adopted {
@@ -1277,10 +1290,34 @@ func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64
 		return
 	}
 	if affected, _ := res.RowsAffected(); affected != 1 {
+		if sessionID != nil && *sessionID > 0 {
+			var taskStatus string
+			_ = tx.Get(&taskStatus, `SELECT status FROM TF_sign_tasks WHERE id=?`, task.ID)
+			sessionStatus := "failed"
+			if taskStatus == "cancelled" {
+				sessionStatus = "cancelled"
+			}
+			_, _ = tx.Exec(`UPDATE TF_bilibili_live_sessions
+				SET status=?, finished_at=?, updated_at=?
+				WHERE id=? AND status IN ('running','discovering')`,
+				sessionStatus, finished, finished, *sessionID)
+		}
 		if s.tasks != nil {
 			s.tasks.markRunLockLost(tx, runID)
+		} else {
+			_ = tx.Commit()
 		}
 		return
+	}
+	if sessionID != nil && *sessionID > 0 {
+		sessionStatus := "completed"
+		if status == "failed" {
+			sessionStatus = "failed"
+		}
+		_, _ = tx.Exec(`UPDATE TF_bilibili_live_sessions
+			SET status=?, finished_at=?, updated_at=?
+			WHERE id=? AND status IN ('running','discovering')`,
+			sessionStatus, finished, finished, *sessionID)
 	}
 	_, _ = tx.Exec(`UPDATE TF_plugin_accounts SET last_run_at=?, last_error_code=?, last_error_message=?,
 		status=CASE WHEN ? THEN 'credential_expired' ELSE status END, updated_at=? WHERE id=?`,
@@ -1306,7 +1343,6 @@ func (s *LiveService) finish(task *model.SignTask, sessionID *int64, runID int64
 			slog.String("task", task.TaskNo), slog.String("status", status),
 			slog.Int("success", success), slog.Int("failed", failed))
 	}
-	_ = sessionID
 	_ = base64.StdEncoding
 }
 

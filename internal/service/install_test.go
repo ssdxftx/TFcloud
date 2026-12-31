@@ -103,3 +103,63 @@ func TestInstallRequiresToken(t *testing.T) {
 		t.Fatal("令牌校验失败时不应创建管理员")
 	}
 }
+
+func TestInstallRollsBackWhenMarkerWriteFails(t *testing.T) {
+	store := newTestStore(t)
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir: dir, Database: store.Path, HTTPAddr: ":8787",
+		InstallToken: "test-install-token", SignWorkerCount: 2,
+	}
+	envPath := filepath.Join(dir, ".env")
+	originalEnv := []byte("CUSTOM_FLAG=keep-me\n")
+	if err := os.WriteFile(envPath, originalEnv, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewInstall(store, cfg, NewSettings(store, cfg))
+	input := InstallInput{SiteURL: "https://example.com", InstallToken: "test-install-token"}
+	input.Admin.Username = "admin"
+	input.Admin.Password = "password123"
+
+	// 用同名目录占住安装标记路径，模拟安装标记原子替换失败。
+	if err := os.Mkdir(filepath.Join(dir, "installed.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Run(input); err == nil {
+		t.Fatal("安装标记写入失败时安装应返回错误")
+	}
+	if cfg.SecretKey() != "" || cfg.FingerprintSecret() != "" {
+		t.Fatal("安装失败后不应把新密钥切换到内存配置")
+	}
+	restored, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restored) != string(originalEnv) {
+		t.Fatalf("安装失败后应恢复原 .env，实际 %q", string(restored))
+	}
+	var admins int
+	if err := store.Read.Get(&admins, `SELECT COUNT(1) FROM TF_users WHERE role='admin'`); err != nil {
+		t.Fatal(err)
+	}
+	if admins != 0 {
+		t.Fatalf("安装失败后不应残留管理员，实际 %d", admins)
+	}
+	var settings int
+	if err := store.Read.Get(&settings, `SELECT COUNT(1) FROM TF_settings WHERE setting_key='site.base_url'`); err != nil {
+		t.Fatal(err)
+	}
+	if settings != 0 {
+		t.Fatalf("安装失败后不应残留站点配置，实际 %d", settings)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "installed.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Run(input); err != nil {
+		t.Fatalf("清理故障后重试安装应成功: %v", err)
+	}
+	if !cfg.IsInstalled() {
+		t.Fatal("重试安装后应写入安装标记")
+	}
+}

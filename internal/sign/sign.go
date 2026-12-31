@@ -129,7 +129,7 @@ func (c *Context) IntSetting(key string, fallback int) int {
 type Plugin interface {
 	Metadata() Metadata
 	CredentialRules() []CredentialRule
-	ValidateAccount(creds map[string]any) (*Profile, error)
+	ValidateAccount(ctx context.Context, creds map[string]any) (*Profile, error)
 	SupportedActions() []string
 	Execute(ctx context.Context, c *Context) (*Result, error)
 }
@@ -137,7 +137,7 @@ type Plugin interface {
 // RefreshingValidator 在验证账号时一并返回刷新后的凭据（天翼云盘/小米运动/哔咔）。
 // 通过返回值传递刷新结果，避免在共享插件实例上保存请求级状态。
 type RefreshingValidator interface {
-	ValidateAccountWithRefresh(creds map[string]any) (*Profile, map[string]any, error)
+	ValidateAccountWithRefresh(ctx context.Context, creds map[string]any) (*Profile, map[string]any, error)
 }
 
 type Registry struct {
@@ -177,8 +177,26 @@ type HTTP struct {
 }
 
 func NewHTTP() *HTTP {
+	return newHTTPClient(false)
+}
+
+// NewHTTPWithPrivateEndpoints 仅供测试或可信本地联调使用，允许连接
+// loopback/私网地址；生产代码应使用 NewHTTP。
+func NewHTTPWithPrivateEndpoints() *HTTP {
+	return newHTTPClient(true)
+}
+
+func newHTTPClient(allowPrivate bool) *HTTP {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if allowPrivate {
+		transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	} else {
+		transport.DialContext = safeDialContext
+	}
 	return &HTTP{Client: &http.Client{
-		Timeout: 25 * time.Second,
+		Timeout:   25 * time.Second,
+		Transport: transport,
 		// 与 PHP 版 CurlJsonHttpClient/CurlSportHttpClient 一致：默认不跟随 3xx。
 		// 需要抓 Location 或跟随登录跳转的调用方显式使用 NoRedirect/FollowRedirect。
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -188,8 +206,12 @@ func NewHTTP() *HTTP {
 // NewHTTPFollow 返回遵循安全重定向策略的客户端。移动云盘等上游默认
 // 使用 Go 原生跟随行为，需要保留该语义时使用此构造函数。
 func NewHTTPFollow() *HTTP {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = safeDialContext
 	return &HTTP{Client: &http.Client{
 		Timeout:       25 * time.Second,
+		Transport:     transport,
 		CheckRedirect: checkRedirect,
 	}}
 }
@@ -203,6 +225,16 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if isPrivateRedirectHost(req.URL.Hostname()) {
 		return fmt.Errorf("拒绝重定向到内网地址")
+	}
+	host := strings.TrimSpace(req.URL.Hostname())
+	ips, err := lookupRedirectIPs(req.Context(), host)
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("无法解析重定向目标地址")
+	}
+	for _, addr := range ips {
+		if isPrivateRedirectHost(addr.IP.String()) {
+			return fmt.Errorf("拒绝重定向到内网地址")
+		}
 	}
 	if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
 		// 跨主机 POST 会重放表单里的账号密码/令牌，直接拒绝。
@@ -226,6 +258,43 @@ func isPrivateRedirectHost(host string) bool {
 		return false
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+}
+
+var lookupRedirectIPs = net.DefaultResolver.LookupIPAddr
+
+// SafeDialContext 暴露安全拨号策略，供其它内部 HTTP 客户端复用。
+func SafeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return safeDialContext(ctx, network, address)
+}
+
+func safeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if isPrivateRedirectHost(host) {
+		return nil, fmt.Errorf("拒绝连接内网地址")
+	}
+	ips, err := lookupRedirectIPs(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("无法解析目标地址")
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	var lastErr error
+	for _, item := range ips {
+		if isPrivateRedirectHost(item.IP.String()) {
+			continue
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(item.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("拒绝连接内网地址")
 }
 
 type RequestOptions struct {
@@ -327,9 +396,12 @@ func (h *HTTP) Do(ctx context.Context, method, target string, opts RequestOption
 		defer gz.Close()
 		reader = gz
 	}
-	raw, err := io.ReadAll(io.LimitReader(reader, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(reader, (8<<20)+1))
 	if err != nil {
 		return nil, Fail("UPSTREAM_REQUEST_FAILED", "读取上游响失败", 502)
+	}
+	if len(raw) > 8<<20 {
+		return nil, Fail("UPSTREAM_RESPONSE_TOO_LARGE", "上游响应超过 8MiB 限制", 502)
 	}
 
 	out := &Response{

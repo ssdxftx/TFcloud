@@ -21,6 +21,9 @@ const (
 	captchaLength   = 5
 )
 
+// captchaGenerator 由 IssueChallenge 使用，测试可替换为固定验证码。
+var captchaGenerator = captchaCode
+
 func captchaCode(length int) string {
 	buf := make([]byte, length)
 	max := big.NewInt(int64(len(captchaAlphabet)))

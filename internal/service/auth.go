@@ -5,10 +5,12 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -33,15 +35,33 @@ const (
 )
 
 type AuthService struct {
-	store     *database.Store
-	cfg       *config.Config
-	settings  *SettingsService
-	mail      *MailService
-	challenge *challengeStore
+	store       *database.Store
+	cfg         *config.Config
+	settings    *SettingsService
+	mail        *MailService
+	challenge   *challengeStore
+	cleanupMu   sync.Mutex
+	lastCleanup time.Time
 }
 
 func NewAuth(store *database.Store, cfg *config.Config, settings *SettingsService, mail *MailService) *AuthService {
 	return &AuthService{store: store, cfg: cfg, settings: settings, mail: mail, challenge: newChallengeStore(store)}
+}
+
+// maybeCleanupAuthState 定期清理过期的人机验证和登录失败记录，避免表无限增长。
+func (s *AuthService) maybeCleanupAuthState() {
+	s.cleanupMu.Lock()
+	now := time.Now()
+	if !s.lastCleanup.IsZero() && now.Sub(s.lastCleanup) < 5*time.Minute {
+		s.cleanupMu.Unlock()
+		return
+	}
+	s.lastCleanup = now
+	s.cleanupMu.Unlock()
+	cutoff := database.Ts(now.Add(-24 * time.Hour))
+	_, _ = s.store.Write.Exec(`DELETE FROM TF_challenges WHERE expires_at <= ?`, database.Ts(now))
+	_, _ = s.store.Write.Exec(`DELETE FROM TF_login_failures
+		WHERE updated_at < ? AND (locked_until IS NULL OR locked_until < ?)`, cutoff, database.Ts(now))
 }
 
 // ---------- 归一化 ----------
@@ -184,15 +204,6 @@ func (s *AuthService) Register(in RegisterInput, ip, ua string) (map[string]any,
 
 	usernameNorm := NormalizeIdentity(username)
 	emailNorm := NormalizeIdentity(email)
-	var exists int
-	_ = s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE username_norm = ?`, usernameNorm)
-	if exists > 0 {
-		return nil, respond.NewError("USER_FIELD_DUPLICATE", "用户名已存在", 409)
-	}
-	_ = s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE email_norm = ?`, emailNorm)
-	if exists > 0 {
-		return nil, respond.NewError("USER_FIELD_DUPLICATE", "邮箱已被使用", 409)
-	}
 
 	// 对齐 PHP AuthService::register：仅当注册邮箱验证开启且邮件服务可用时才消费验证码；
 	// 邮件未启用时原实现直接放行注册，而不是拒绝注册。
@@ -223,23 +234,32 @@ func (s *AuthService) Register(in RegisterInput, ip, ua string) (map[string]any,
 }
 
 func (s *AuthService) Login(account, password, ip, ua string) (map[string]any, error) {
+	s.maybeCleanupAuthState()
 	account = strings.TrimSpace(account)
-	loginKey := NormalizeIdentity(account)
-	if !s.loginAllowed(loginKey) {
+	identity := NormalizeIdentity(account)
+	loginKey := identity + "|" + ip
+	accountKey := "account|" + identity
+	if !s.loginAllowed(loginKey, loginFailureLimit) || s.accountLocked(identity) {
 		return nil, respond.NewError("AUTH_ACCOUNT_LOCKED", "登录尝试过多，请 15 分钟后再试", 429)
 	}
 	var user model.User
 	var err error
 	if validEmail(account) {
-		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE email_norm = ?`, NormalizeIdentity(account))
+		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE email_norm = ?`, identity)
 	} else {
-		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE username_norm = ?`, NormalizeIdentity(account))
+		err = s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE username_norm = ?`, identity)
 	}
-	if err != nil || user.Status != "active" || !s.verifyPassword(password, user.PasswordHash) {
-		s.recordLoginFailure(loginKey)
+	if err != nil || user.Status != "active" {
+		// 未知/停用账号不写入失败表，避免攻击者用随机 identity 填表。
+		return nil, respond.NewError("AUTH_INVALID_CREDENTIALS", "账号或密码错误", 401)
+	}
+	if !s.verifyPassword(password, user.PasswordHash) {
+		s.recordLoginFailure(loginKey, loginFailureLimit)
+		s.recordLoginFailure(accountKey, loginFailureLimitAccount)
 		return nil, respond.NewError("AUTH_INVALID_CREDENTIALS", "账号或密码错误", 401)
 	}
 	s.clearLoginFailures(loginKey)
+	s.clearLoginFailures(accountKey)
 	now := database.Now()
 	stored := ""
 	if user.PasswordHash != nil {
@@ -255,11 +275,12 @@ func (s *AuthService) Login(account, password, ip, ua string) (map[string]any, e
 }
 
 const (
-	loginFailureWindow = 15 * time.Minute
-	loginFailureLimit  = 5
+	loginFailureWindow       = 15 * time.Minute
+	loginFailureLimit        = 5
+	loginFailureLimitAccount = 30
 )
 
-func (s *AuthService) loginAllowed(key string) bool {
+func (s *AuthService) loginAllowed(key string, limit int) bool {
 	var row struct {
 		Failures        int     `db:"failures"`
 		WindowStartedAt string  `db:"window_started_at"`
@@ -280,10 +301,28 @@ func (s *AuthService) loginAllowed(key string) bool {
 		_, _ = s.store.Write.Exec(`DELETE FROM TF_login_failures WHERE login_key = ?`, key)
 		return true
 	}
-	return row.Failures < loginFailureLimit
+	return row.Failures < limit
 }
 
-func (s *AuthService) recordLoginFailure(key string) {
+// accountLocked 只对来自多个 IP 的持续失败触发账号级锁定，避免单个来源
+// 通过共享账号级计数把合法用户锁在门外；单 IP 仍由 loginKey 限流兜底。
+func (s *AuthService) accountLocked(identity string) bool {
+	accountKey := "account|" + identity
+	if s.loginAllowed(accountKey, loginFailureLimitAccount) {
+		return false
+	}
+	prefix := identity + "|"
+	var ipRows int
+	if err := s.store.Read.Get(&ipRows, `SELECT COUNT(1) FROM TF_login_failures
+		WHERE substr(login_key, 1, ?) = ? AND login_key <> ?
+		  AND window_started_at >= ?`,
+		len(prefix), prefix, accountKey, database.Ts(time.Now().Add(-loginFailureWindow))); err != nil {
+		return false
+	}
+	return ipRows >= 2
+}
+
+func (s *AuthService) recordLoginFailure(key string, limit int) {
 	tx, err := s.store.Write.Beginx()
 	if err != nil {
 		return
@@ -305,7 +344,7 @@ func (s *AuthService) recordLoginFailure(key string) {
 		}
 	}
 	var locked any
-	if failures >= loginFailureLimit {
+	if failures >= limit {
 		locked = database.Ts(now.Add(loginFailureWindow))
 	}
 	_, err = tx.Exec(`INSERT INTO TF_login_failures(login_key, failures, window_started_at, locked_until, updated_at)
@@ -412,6 +451,12 @@ func (s *AuthService) issueSession(userID int64, ip, ua, now string) (map[string
 		userID, secure.SHA256Hex(plain), ip, ua, now, expires, now); err != nil {
 		return nil, respond.Internal("创建会话失败")
 	}
+	// 每个用户只保留最近的有限个并发会话，避免会话表无限增长。
+	_, _ = s.store.Write.Exec(`UPDATE TF_sessions SET revoked_at = ?
+		WHERE user_id = ? AND revoked_at IS NULL AND id NOT IN (
+			SELECT id FROM TF_sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+			ORDER BY created_at DESC LIMIT 20
+		)`, now, userID, userID, now)
 	if _, err := s.store.Write.Exec(`UPDATE TF_users SET last_login_at=?, last_login_ip=?, updated_at=? WHERE id=?`,
 		now, ip, now, userID); err != nil {
 		return nil, respond.Internal("更新登录状态失败")
@@ -449,17 +494,18 @@ func (s *AuthService) PublicUser(userID int64) (map[string]any, error) {
 		(identity.ProfileJSON == nil || !strings.Contains(*identity.ProfileJSON, "relay_application"))
 
 	return map[string]any{
-		"id":               user.ID,
-		"username":         user.Username,
-		"display_name":     user.DisplayName,
-		"email":            user.Email,
-		"qq":               user.QQ,
-		"role":             user.Role,
-		"status":           user.Status,
-		"daily_sign_email": user.DailySignEmail == 1,
-		"push_channel":     firstNonEmpty(user.PushChannel, "none"),
-		"push_token":       deref(user.PushToken),
-		"has_password":     user.HasPassword(),
+		"id":                    user.ID,
+		"username":              user.Username,
+		"display_name":          user.DisplayName,
+		"email":                 user.Email,
+		"qq":                    user.QQ,
+		"role":                  user.Role,
+		"status":                user.Status,
+		"daily_sign_email":      user.DailySignEmail == 1,
+		"push_channel":          firstNonEmpty(user.PushChannel, "none"),
+		"push_token":            "",
+		"push_token_configured": deref(user.PushToken) != "",
+		"has_password":          user.HasPassword(),
 		"qq_binding": map[string]any{
 			"bound":           qqBound,
 			"requires_rebind": requiresRebind,
@@ -559,9 +605,15 @@ func (s *AuthService) UpdateProfile(userID int64, input map[string]any, currentT
 		if !contains([]string{"none", "wecom", "serverchan", "pushplus", "bark"}, channel) {
 			return nil, respond.NewError("VALIDATION_FAILED", "推送渠道无效", 422)
 		}
+		oldChannel := firstNonEmpty(user.PushChannel, "none")
 		token := deref(user.PushToken)
 		if v, exists := input["push_token"]; exists {
-			token = strings.TrimSpace(str(v))
+			candidate := strings.TrimSpace(str(v))
+			if candidate != "" {
+				token = candidate
+			} else if channel != "none" && channel != oldChannel {
+				return nil, respond.NewError("VALIDATION_FAILED", "请填写所选推送渠道的令牌", 422)
+			}
 		}
 		if len(token) > 255 {
 			return nil, respond.NewError("VALIDATION_FAILED", "推送令牌过长", 422)
@@ -616,17 +668,21 @@ func (s *AuthService) IssueEmailCode(email, ip, purpose string) (map[string]any,
 	if !truthy(s.settings.Group("mail")["enabled"]) {
 		return nil, respond.NewError("MAIL_DISABLED", "邮件服务尚未启用，请联系管理员", 409)
 	}
+	site := s.settings.Group("site")
+	if purpose == "register" && !truthy(site["registration_enabled"]) {
+		return nil, respond.NewError("REGISTRATION_DISABLED", "站点已关闭注册", 403)
+	}
 
 	norm := NormalizeIdentity(email)
+	deliver := true
 	if purpose == "register" {
 		var exists int
 		_ = s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE email_norm = ?`, norm)
 		if exists > 0 {
-			return nil, respond.NewError("USER_FIELD_DUPLICATE", "该邮箱已注册过账号，可直接登录或找回密码", 409)
+			deliver = false
 		}
 	}
 
-	deliver := true
 	var targetUserID *int64
 	if purpose == "login" {
 		var u struct {
@@ -640,25 +696,6 @@ func (s *AuthService) IssueEmailCode(email, ip, purpose string) (map[string]any,
 		}
 	}
 
-	var latest *string
-	_ = s.store.Read.Get(&latest, `SELECT created_at FROM TF_email_verification_codes
-		WHERE email_norm = ? AND purpose = ? ORDER BY id DESC LIMIT 1`, norm, purpose)
-	if latest != nil {
-		if t, ok := database.Parse(*latest); ok && time.Since(t) < codeResend {
-			return nil, respond.NewError("VERIFICATION_CODE_TOO_FREQUENT", "验证码发送过于频繁，请稍后再试", 429)
-		}
-	}
-	hourAgo := database.Ts(time.Now().Add(-time.Hour))
-	ipHash := secure.SHA256Hex(ip)
-	var emailHourly, ipHourly int
-	_ = s.store.Read.Get(&emailHourly, `SELECT COUNT(1) FROM TF_email_verification_codes
-		WHERE email_norm = ? AND purpose = ? AND created_at >= ?`, norm, purpose, hourAgo)
-	_ = s.store.Read.Get(&ipHourly, `SELECT COUNT(1) FROM TF_email_verification_codes
-		WHERE ip_hash = ? AND created_at >= ?`, ipHash, hourAgo)
-	if emailHourly >= codeHourlyEmail || ipHourly >= codeHourlyIP {
-		return nil, respond.NewError("VERIFICATION_CODE_TOO_FREQUENT", "发送次数已达上限，请一小时后再试", 429)
-	}
-
 	code := randomCode()
 	codeHash, err := s.hmacHex(code)
 	if err != nil {
@@ -670,6 +707,31 @@ func (s *AuthService) IssueEmailCode(email, ip, purpose string) (map[string]any,
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// 频率检查与写入放在同一个写事务中，避免并发请求同时通过检查。
+	var latest *string
+	if err := tx.Get(&latest, `SELECT created_at FROM TF_email_verification_codes
+		WHERE email_norm = ? AND purpose = ? ORDER BY id DESC LIMIT 1`, norm, purpose); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if latest != nil {
+		if t, ok := database.Parse(*latest); ok && time.Since(t) < codeResend {
+			return nil, respond.NewError("VERIFICATION_CODE_TOO_FREQUENT", "验证码发送过于频繁，请稍后再试", 429)
+		}
+	}
+	hourAgo := database.Ts(time.Now().Add(-time.Hour))
+	ipHash := secure.SHA256Hex(ip)
+	var emailHourly, ipHourly int
+	if err := tx.Get(&emailHourly, `SELECT COUNT(1) FROM TF_email_verification_codes
+		WHERE email_norm = ? AND purpose = ? AND created_at >= ?`, norm, purpose, hourAgo); err != nil {
+		return nil, err
+	}
+	if err := tx.Get(&ipHourly, `SELECT COUNT(1) FROM TF_email_verification_codes
+		WHERE ip_hash = ? AND created_at >= ?`, ipHash, hourAgo); err != nil {
+		return nil, err
+	}
+	if emailHourly >= codeHourlyEmail || ipHourly >= codeHourlyIP {
+		return nil, respond.NewError("VERIFICATION_CODE_TOO_FREQUENT", "发送次数已达上限，请一小时后再试", 429)
+	}
 	if _, err := tx.Exec(`UPDATE TF_email_verification_codes SET consumed_at = ?
 		WHERE email_norm = ? AND purpose = ? AND consumed_at IS NULL`, now, norm, purpose); err != nil {
 		return nil, err
@@ -708,11 +770,16 @@ func (s *AuthService) IssueEmailCode(email, ip, purpose string) (map[string]any,
 	if targetUserID != nil {
 		uid = *targetUserID
 	}
+	response := map[string]any{"expires_in": int(codeTTL.Seconds()), "resend_after": int(codeResend.Seconds())}
 	if err := s.mail.SendTransactional(email, subject, html, text, templateCode, uid); err != nil {
 		_, _ = s.store.Write.Exec(`UPDATE TF_email_verification_codes SET consumed_at = ? WHERE id = ?`, database.Now(), codeID)
+		if purpose == "register" || purpose == "login" {
+			// 避免通过“发送失败/成功”的差异枚举账号或泄露 SMTP 状态；错误已由邮件服务记录。
+			return response, nil
+		}
 		return nil, err
 	}
-	return map[string]any{"expires_in": int(codeTTL.Seconds()), "resend_after": int(codeResend.Seconds())}, nil
+	return response, nil
 }
 
 func (s *AuthService) ConsumeEmailCode(email, code, purpose string) error {
@@ -873,41 +940,51 @@ func (s *AuthService) IssuePasswordReset(email string) (map[string]any, error) {
 	var user model.User
 	if err := s.store.Read.Get(&user, `SELECT * FROM TF_users WHERE email_norm = ? AND status = 'active'`,
 		NormalizeIdentity(email)); err != nil {
-		time.Sleep(200 * time.Millisecond)
 		return response, nil
 	}
-	var latest *string
-	_ = s.store.Read.Get(&latest, `SELECT created_at FROM TF_password_change_codes
-		WHERE user_id = ? AND purpose = 'reset' ORDER BY id DESC LIMIT 1`, user.ID)
-	if latest != nil {
-		if t, ok := database.Parse(*latest); ok && time.Since(t) < codeResend {
-			return response, nil
-		}
-	}
-	var hourly int
-	_ = s.store.Read.Get(&hourly, `SELECT COUNT(1) FROM TF_password_change_codes
-		WHERE user_id = ? AND purpose = 'reset' AND created_at >= ?`, user.ID, database.Ts(time.Now().Add(-time.Hour)))
-	if hourly >= 5 {
-		return response, nil
-	}
-
 	code := randomCode()
 	codeHash, err := s.hmacHex(code)
 	if err != nil {
 		return nil, err
 	}
 	now := database.Now()
-	if _, err := s.store.Write.Exec(`UPDATE TF_password_change_codes SET consumed_at = ?
+	tx, err := s.store.Write.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var latest *string
+	if err := tx.Get(&latest, `SELECT created_at FROM TF_password_change_codes
+		WHERE user_id = ? AND purpose = 'reset' ORDER BY id DESC LIMIT 1`, user.ID); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if latest != nil {
+		if t, ok := database.Parse(*latest); ok && time.Since(t) < codeResend {
+			return response, nil
+		}
+	}
+	var hourly int
+	if err := tx.Get(&hourly, `SELECT COUNT(1) FROM TF_password_change_codes
+		WHERE user_id = ? AND purpose = 'reset' AND created_at >= ?`, user.ID, database.Ts(time.Now().Add(-time.Hour))); err != nil {
+		return nil, err
+	}
+	if hourly >= 5 {
+		return response, nil
+	}
+	if _, err := tx.Exec(`UPDATE TF_password_change_codes SET consumed_at = ?
 		WHERE user_id = ? AND purpose = 'reset' AND consumed_at IS NULL`, now, user.ID); err != nil {
 		return nil, err
 	}
-	res, err := s.store.Write.Exec(`INSERT INTO TF_password_change_codes
+	res, err := tx.Exec(`INSERT INTO TF_password_change_codes
 		(user_id, purpose, email, code_hash, attempts, expires_at, created_at) VALUES(?,?,?,?,0,?,?)`,
 		user.ID, "reset", email, codeHash, database.Ts(time.Now().Add(codeTTL)), now)
 	if err != nil {
 		return nil, err
 	}
 	codeID, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	html, text := RenderNotification(NotificationData{
 		Title:     "重置登录密码",
 		Preheader: "你的密码重置验证码已送达",
@@ -921,10 +998,12 @@ func (s *AuthService) IssuePasswordReset(email string) (map[string]any, error) {
 		Accent: "#6366f1",
 		Action: "返回密码重置页面",
 	})
-	if err := s.mail.SendTransactional(email, "重置登录密码验证码", html, text, "password_reset_code", user.ID); err != nil {
-		_, _ = s.store.Write.Exec(`UPDATE TF_password_change_codes SET consumed_at = ? WHERE id = ?`, database.Now(), codeID)
-		return nil, err
-	}
+	// 发信异步执行，接口始终返回统一结果，避免通过响应内容或耗时枚举账号。
+	go func() {
+		if err := s.mail.SendTransactional(email, "重置登录密码验证码", html, text, "password_reset_code", user.ID); err != nil {
+			_, _ = s.store.Write.Exec(`UPDATE TF_password_change_codes SET consumed_at = ? WHERE id = ?`, database.Now(), codeID)
+		}
+	}()
 	return response, nil
 }
 
@@ -1036,7 +1115,7 @@ func greetingFor(purpose string) string {
 type challengeRecord struct {
 	IDHash     string
 	Purpose    string
-	Answer     string
+	AnswerHash string
 	IssuedAt   time.Time
 	ExpiresAt  time.Time
 	VerifiedAt time.Time
@@ -1057,7 +1136,7 @@ func (c *challengeStore) put(id string, rec *challengeRecord) error {
 	_, err := c.store.Write.Exec(`INSERT INTO TF_challenges
 		(id, id_hash, purpose, answer, issued_at, expires_at, verified_at, attempts, ip_hash, agent_hash, created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		id, rec.IDHash, rec.Purpose, rec.Answer, database.Ts(rec.IssuedAt), database.Ts(rec.ExpiresAt),
+		id, rec.IDHash, rec.Purpose, rec.AnswerHash, database.Ts(rec.IssuedAt), database.Ts(rec.ExpiresAt),
 		nilTime(rec.VerifiedAt), rec.Attempts, rec.IPHash, rec.AgentHash, database.Now())
 	return err
 }
@@ -1067,7 +1146,7 @@ func (c *challengeStore) snapshot(id string) (challengeRecord, bool) {
 	var row struct {
 		IDHash     string  `db:"id_hash"`
 		Purpose    string  `db:"purpose"`
-		Answer     string  `db:"answer"`
+		AnswerHash string  `db:"answer"`
 		IssuedAt   string  `db:"issued_at"`
 		ExpiresAt  string  `db:"expires_at"`
 		VerifiedAt *string `db:"verified_at"`
@@ -1088,7 +1167,7 @@ func (c *challengeStore) snapshot(id string) (challengeRecord, bool) {
 		return challengeRecord{}, false
 	}
 	rec := challengeRecord{
-		IDHash: row.IDHash, Purpose: row.Purpose, Answer: row.Answer, IssuedAt: issued, ExpiresAt: expires,
+		IDHash: row.IDHash, Purpose: row.Purpose, AnswerHash: row.AnswerHash, IssuedAt: issued, ExpiresAt: expires,
 		Attempts: row.Attempts, IPHash: row.IPHash, AgentHash: row.AgentHash,
 	}
 	if row.VerifiedAt != nil {
@@ -1151,19 +1230,20 @@ func nilTime(t time.Time) any {
 }
 
 func (s *AuthService) IssueChallenge(purpose, ip, agent string) (map[string]any, error) {
+	s.maybeCleanupAuthState()
 	if !contains([]string{"login", "register"}, purpose) {
 		return nil, respond.NewError("VALIDATION_FAILED", "人机验证用途无效", 422)
 	}
-	answer := captchaCode(captchaLength)
+	answer := captchaGenerator(captchaLength)
 	id := secure.RandomHex(16)
 	if err := s.challenge.put(id, &challengeRecord{
-		IDHash:    secure.SHA256Hex(id),
-		Purpose:   purpose,
-		Answer:    answer,
-		IssuedAt:  time.Now(),
-		ExpiresAt: time.Now().Add(challengeTTL),
-		IPHash:    secure.SHA256Hex(ip),
-		AgentHash: secure.SHA256Hex(agent),
+		IDHash:     secure.SHA256Hex(id),
+		Purpose:    purpose,
+		AnswerHash: secure.SHA256Hex(strings.ToUpper(strings.TrimSpace(answer))),
+		IssuedAt:   time.Now(),
+		ExpiresAt:  time.Now().Add(challengeTTL),
+		IPHash:     secure.SHA256Hex(ip),
+		AgentHash:  secure.SHA256Hex(agent),
 	}); err != nil {
 		return nil, respond.Internal("创建人机验证失败")
 	}
@@ -1174,7 +1254,7 @@ func (s *AuthService) IssueChallenge(purpose, ip, agent string) (map[string]any,
 	}, nil
 }
 
-// 说明：挑战绑定「ID + UA」，验证码答案只保存在服务端内存中。
+// 说明：挑战绑定「ID + UA」，验证码答案保存在服务端数据库中。
 // 反代/CDN 后面出口 IP 会随连接变化，因此不强制绑定 IP；IP 仍会记录供风控排查。
 func (s *AuthService) VerifyChallenge(id, answer, ip, agent string) (map[string]any, error) {
 	rec, ok := s.challenge.snapshot(id)
@@ -1185,12 +1265,12 @@ func (s *AuthService) VerifyChallenge(id, answer, ip, agent string) (map[string]
 		return nil, respond.NewError("HUMAN_CHALLENGE_EXPIRED", "验证已过期，请重试", 422)
 	}
 	serverElapsed := time.Since(rec.IssuedAt).Milliseconds()
-	if serverElapsed < minChallengeMs || serverElapsed > 120000 {
+	if serverElapsed < minChallengeMs || serverElapsed > challengeTTL.Milliseconds() {
 		s.challenge.failAttempt(id)
 		return nil, respond.NewError("HUMAN_CHALLENGE_INCOMPLETE", "验证已过期，请重新获取验证码", 422)
 	}
 	answer = strings.ToUpper(strings.TrimSpace(answer))
-	if !hmac.Equal([]byte(answer), []byte(rec.Answer)) {
+	if !hmac.Equal([]byte(secure.SHA256Hex(answer)), []byte(rec.AnswerHash)) {
 		s.challenge.failAttempt(id)
 		return nil, respond.NewError("HUMAN_CHALLENGE_INCOMPLETE", "验证码不正确，请重试", 422)
 	}

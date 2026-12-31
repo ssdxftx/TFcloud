@@ -62,7 +62,7 @@ export default function TasksPage () {
   const operate = async (task: SignTask, action: 'retry' | 'cancel') => {
     setBusy(task.task_no);
     try {
-      await apiRequest<SignTask>({ method: 'POST', url: `/sign-tasks/${task.task_no}/${action}` });
+      await apiRequest<SignTask>({ method: 'POST', url: `/sign-tasks/${encodeURIComponent(task.task_no)}/${action}` });
       toast.success(action === 'retry' ? '任务已重新排队' : '任务已取消');
       await load();
     } catch (error) {
@@ -103,7 +103,7 @@ export default function TasksPage () {
             <div className='flex flex-col gap-2 p-3 md:hidden'>
               {!tasks.length && <p className='py-10 text-center text-sm text-default-400'>暂无符合条件的任务</p>}
               {tasks.map((task) => (
-                <div key={task.task_no} role='button' tabIndex={0} className='cursor-pointer rounded-2xl border border-divider bg-content1/60 p-4 text-left transition active:scale-[0.99]' onClick={() => navigate(`/TFYT/tasks/${task.task_no}`)} onKeyDown={(event) => { if (event.key === 'Enter') navigate(`/TFYT/tasks/${task.task_no}`); }}>
+                <div key={task.task_no} role='button' tabIndex={0} className='cursor-pointer rounded-2xl border border-divider bg-content1/60 p-4 text-left transition active:scale-[0.99]' onClick={() => navigate(`/TFYT/tasks/${encodeURIComponent(task.task_no)}`)} onKeyDown={(event) => { if (event.key === 'Enter') navigate(`/TFYT/tasks/${encodeURIComponent(task.task_no)}`); }}>
                   <div className='flex items-center justify-between gap-2'>
                     <p className='text-sm font-medium'>{pluginNames[task.plugin_code] || task.plugin_code} · {actionNames[task.action] || task.action}</p>
                     <StatusChip status={task.status} />
@@ -137,13 +137,13 @@ export default function TasksPage () {
               <TableBody emptyContent='暂无符合条件的任务'>
                 {tasks.map((task) => (
                   <TableRow key={task.task_no}>
-                    <TableCell><button className='font-mono text-xs text-primary hover:underline' onClick={() => navigate(`/TFYT/tasks/${task.task_no}`)}>{shortTaskNo(task.task_no)}</button></TableCell>
+                    <TableCell><button className='font-mono text-xs text-primary hover:underline' onClick={() => navigate(`/TFYT/tasks/${encodeURIComponent(task.task_no)}`)}>{shortTaskNo(task.task_no)}</button></TableCell>
                     <TableCell><div><p className='text-sm'>{pluginNames[task.plugin_code] || task.plugin_code}</p><p className='text-xs text-default-400'>{actionNames[task.action] || task.action}</p></div></TableCell>
                     <TableCell><StatusChip status={task.status} /></TableCell>
                     <TableCell><span className='text-xs text-default-500'>{task.counts.success + task.counts.already} 成功 / {task.counts.failed} 失败</span></TableCell>
                     <TableCell><span className='whitespace-nowrap text-xs'>{formatDateTime(task.created_at)}</span></TableCell>
                     <TableCell><div className='flex justify-end gap-1'>
-                      <Tooltip content='查看任务详情'><Button isIconOnly size='sm' variant='light' aria-label='查看任务详情' onPress={() => navigate(`/TFYT/tasks/${task.task_no}`)}><LuEye /></Button></Tooltip>
+                      <Tooltip content='查看任务详情'><Button isIconOnly size='sm' variant='light' aria-label='查看任务详情' onPress={() => navigate(`/TFYT/tasks/${encodeURIComponent(task.task_no)}`)}><LuEye /></Button></Tooltip>
                       {['failed', 'cancelled'].includes(task.status) && <Tooltip content='重新执行任务'><Button isIconOnly size='sm' variant='light' color='warning' className='h-7 w-7 min-w-7' aria-label='重新执行任务' isLoading={busy === task.task_no} onPress={() => void operate(task, 'retry')}><LuRefreshCw className='text-sm' /></Button></Tooltip>}
                       {['pending', 'retrying'].includes(task.status) && <Tooltip content='取消等待中的任务'><Button isIconOnly size='sm' variant='light' color='danger' className='h-7 w-7 min-w-7' aria-label='取消等待中的任务' isLoading={busy === task.task_no} onPress={() => void operate(task, 'cancel')}><LuSquare className='text-sm' /></Button></Tooltip>}
                     </div></TableCell>

@@ -14,6 +14,10 @@ function resolveAssetBase (value: string | undefined): string {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const base = resolveAssetBase(env.VITE_ASSET_BASE || process.env.VITE_ASSET_BASE);
+  const allowedHosts = (env.VITE_DEV_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
 
   return {
     plugins: [
@@ -22,10 +26,12 @@ export default defineConfig(({ mode }) => {
     ],
     base,
     server: {
-      allowedHosts: ['.monkeycode-ai.online'],
+      host: env.VITE_DEV_HOST || '127.0.0.1',
+      allowedHosts,
       proxy: {
         '/api': 'http://127.0.0.1:8787',
         '/health': 'http://127.0.0.1:8787',
+        '/.well-known': 'http://127.0.0.1:8787',
       },
     },
     build: {

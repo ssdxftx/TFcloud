@@ -1,9 +1,14 @@
 .git
 data
+tfcloud
 *.db
 *.db-shm
 *.db-wal
+*.log
 ui/node_modules
+ui/dist
 internal/webui/dist
 .env
 tmp
+docs
+scripts

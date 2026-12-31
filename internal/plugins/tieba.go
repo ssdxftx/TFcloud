@@ -35,12 +35,12 @@ func (p *Tieba) CredentialRules() []sign.CredentialRule {
 
 func (p *Tieba) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *Tieba) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *Tieba) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	if strings.TrimSpace(sign.ValueString(creds["bduss"])) == "" {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "缺少平台凭据：bduss", 422)
 	}
 	c := newTiebaClient(p.http, creds)
-	return c.profile(context.Background())
+	return c.profile(ctx)
 }
 
 func (p *Tieba) Execute(ctx context.Context, c *sign.Context) (*sign.Result, error) {

@@ -26,8 +26,8 @@ func TestMigrateAndMaps(t *testing.T) {
 		t.Fatalf("应创建至少 20 张 TF_ 表，实际 %d", tables)
 	}
 	var version int
-	if err := store.Read.Get(&version, `SELECT MAX(version) FROM schema_migrations`); err != nil || version != 3 {
-		t.Fatalf("迁移版本应为 3，实际 %d (%v)", version, err)
+	if err := store.Read.Get(&version, `SELECT MAX(version) FROM schema_migrations`); err != nil || version != 4 {
+		t.Fatalf("迁移版本应为 4，实际 %d (%v)", version, err)
 	}
 
 	var plugins int
@@ -92,8 +92,8 @@ func TestMigrateAppliesPendingVersionedMigration(t *testing.T) {
 		t.Fatalf("升级迁移失败: %v", err)
 	}
 	var version int
-	if err := store.Read.Get(&version, `SELECT MAX(version) FROM schema_migrations`); err != nil || version != 3 {
-		t.Fatalf("迁移版本应恢复为 3，实际 %d (%v)", version, err)
+	if err := store.Read.Get(&version, `SELECT MAX(version) FROM schema_migrations`); err != nil || version != 4 {
+		t.Fatalf("迁移版本应恢复为 4，实际 %d (%v)", version, err)
 	}
 	var tables int
 	if err := store.Read.Get(&tables, `SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name IN ('TF_challenges','TF_login_failures','TF_rate_limits')`); err != nil || tables != 3 {

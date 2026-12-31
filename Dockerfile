@@ -1,6 +1,6 @@
 # ---------- 1. 构建前端 ----------
 # 前端产物与架构无关，固定用构建机架构，避免 arm64 在 QEMU 下慢慢跑 node
-FROM --platform=$BUILDPLATFORM node:22-alpine AS ui
+FROM --platform=$BUILDPLATFORM node:22.12.0-alpine3.20@sha256:027911463b296bdaf6df82b5ccf2c6b290fee725d5fba6513a037ed019400625 AS ui
 # 国内构建可传 --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /src
@@ -13,7 +13,7 @@ COPY ui/ ./
 RUN mkdir -p /src/internal/webui/dist && pnpm build
 
 # ---------- 2. 构建后端（含前端产物） ----------
-FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.25.0-alpine@sha256:f18a072054848d87a8077455f0ac8a25886f2397f88bfdd222d6fafbb5bba440 AS builder
 # 国内构建可传 --build-arg GOPROXY=https://goproxy.cn,direct
 ARG GOPROXY=https://goproxy.cn,direct
 # buildx 注入的目标平台，Go 直接交叉编译，不依赖 QEMU
@@ -29,7 +29,7 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -tags embedui -trimpath -ldflags="-s -w" -o /out/tfcloud ./cmd/tfcloud
 
 # ---------- 3. 运行 ----------
-FROM alpine:3.20
+FROM alpine:3.20.3@sha256:1e42bbe2508154c9126d48c2b8a75420c3544343bf86fd041fb7527e017a4b4a
 RUN apk add --no-cache ca-certificates tzdata su-exec && \
     addgroup -S tfcloud && adduser -S -G tfcloud -h /app tfcloud && \
     mkdir -p /data && chown -R tfcloud:tfcloud /data

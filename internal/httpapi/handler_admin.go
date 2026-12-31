@@ -248,7 +248,7 @@ func (s *Server) adminAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		respond.Fail(w, r, err)
 		return
 	}
-	out, err := s.Admin.UpdateAccount(id, payload, userID(r), respond.RequestID(r.Context()))
+	out, err := s.Admin.UpdateAccount(r.Context(), id, payload, userID(r), respond.RequestID(r.Context()))
 	if err != nil {
 		respond.Fail(w, r, err)
 		return

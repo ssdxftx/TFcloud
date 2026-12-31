@@ -43,8 +43,16 @@ export class ApiError extends Error {
   }
 }
 
+const configuredBase = import.meta.env.VITE_API_BASE_URL || '/api';
+if (/^https?:\/\//i.test(configuredBase)) {
+  const configured = new URL(configuredBase);
+  if (configured.origin !== window.location.origin) {
+    throw new Error('VITE_API_BASE_URL must be same-origin: browser sessions use HttpOnly cookies and a double-submit CSRF token');
+  }
+}
+
 const client = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
+  baseURL: configuredBase,
   timeout: 30000,
   withCredentials: true,
   headers: { Accept: 'application/json' },

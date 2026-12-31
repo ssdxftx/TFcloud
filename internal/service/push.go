@@ -14,7 +14,12 @@ import (
 	"tfcloud/internal/httpapi/respond"
 )
 
-var pushHTTPClient = &http.Client{Timeout: 15 * time.Second}
+var pushHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // serverchanSctpPattern 匹配 Server酱³ 的 Key（形如 sctp{uid}t...），用于选择独立域名。
 var serverchanSctpPattern = regexp.MustCompile(`(?i)^sctp(\d+)t`)
@@ -78,7 +83,7 @@ func sendPush(channel, token, title, body string) error {
 func pushResultError(channel string, raw []byte) error {
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil
+		return fmt.Errorf("推送服务返回无法解析的响应")
 	}
 	code := func(key string) int {
 		switch value := body[key].(type) {

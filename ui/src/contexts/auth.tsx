@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
 import { AUTH_EXPIRED_EVENT, ApiError, apiRequest } from '@/api/client';
-import type { LoginResult, QqExchangeResult, User } from '@/types/sign';
+import type { LoginResult, User } from '@/types/sign';
 
 interface AuthContextValue {
   user: User | null;
@@ -10,8 +10,6 @@ interface AuthContextValue {
   login: (username: string, password: string, challengeId?: string) => Promise<User>;
   loginWithEmailCode: (email: string, emailCode: string) => Promise<User>;
   registerAccount: (username: string, email: string, password: string, challengeId?: string, emailCode?: string) => Promise<User>;
-  loginWithQqExchange: (exchangeCode: string) => Promise<QqExchangeResult>;
-  completeQqRegistration: (onboardingToken: string, username: string, email: string, emailCode?: string) => Promise<User>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<User | null>;
 }
@@ -67,16 +65,6 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     return result.user;
   }, []);
 
-  const completeQqRegistration = useCallback(async (onboardingToken: string, username: string, email: string, emailCode?: string) => {
-    const result = await apiRequest<LoginResult>({
-      method: 'POST',
-      url: '/auth/qq/register',
-      data: { onboarding_token: onboardingToken, username, email, email_code: emailCode || '' },
-    });
-    setUser(result.user);
-    return result.user;
-  }, []);
-
   const registerAccount = useCallback(async (username: string, email: string, password: string, challengeId?: string, emailCode?: string) => {
     const result = await apiRequest<LoginResult>({
       method: 'POST',
@@ -95,18 +83,6 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const loginWithQqExchange = useCallback(async (exchangeCode: string) => {
-    const result = await apiRequest<QqExchangeResult>({
-      method: 'POST',
-      url: '/auth/qq/exchange',
-      data: { exchange_code: exchangeCode },
-    });
-    if ('user' in result) {
-      setUser(result.user);
-    }
-    return result;
-  }, []);
-
   const value = useMemo<AuthContextValue>(() => ({
     user,
     loading,
@@ -114,11 +90,9 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     login,
     loginWithEmailCode,
     registerAccount,
-    loginWithQqExchange,
-    completeQqRegistration,
     logout,
     refreshUser,
-  }), [user, loading, login, loginWithEmailCode, registerAccount, loginWithQqExchange, completeQqRegistration, logout, refreshUser]);
+  }), [user, loading, login, loginWithEmailCode, registerAccount, logout, refreshUser]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

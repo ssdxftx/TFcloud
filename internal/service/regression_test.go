@@ -175,7 +175,7 @@ func TestReenableAccountSchedulesNextRun(t *testing.T) {
 	}
 
 	svc := &AccountService{store: store}
-	if _, err := svc.Update(userID, accountID, map[string]any{"status": "active"}); err != nil {
+	if _, err := svc.Update(context.Background(), userID, accountID, map[string]any{"status": "active"}); err != nil {
 		t.Fatalf("启用账号失败: %v", err)
 	}
 
@@ -710,7 +710,7 @@ func (failingPlugin) CredentialRules() []sign.CredentialRule {
 	return []sign.CredentialRule{{Key: "bduss", Required: true}}
 }
 func (failingPlugin) SupportedActions() []string { return []string{"daily_sign"} }
-func (failingPlugin) ValidateAccount(map[string]any) (*sign.Profile, error) {
+func (failingPlugin) ValidateAccount(context.Context, map[string]any) (*sign.Profile, error) {
 	return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "凭据无效", 422)
 }
 func (failingPlugin) Execute(context.Context, *sign.Context) (*sign.Result, error) {
@@ -724,11 +724,11 @@ func (refreshingPlugin) CredentialRules() []sign.CredentialRule {
 	return []sign.CredentialRule{{Key: "bduss", Required: true}}
 }
 func (refreshingPlugin) SupportedActions() []string { return []string{"daily_sign"} }
-func (refreshingPlugin) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
-	profile, _, err := (refreshingPlugin{}).ValidateAccountWithRefresh(creds)
+func (refreshingPlugin) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
+	profile, _, err := (refreshingPlugin{}).ValidateAccountWithRefresh(ctx, creds)
 	return profile, err
 }
-func (refreshingPlugin) ValidateAccountWithRefresh(map[string]any) (*sign.Profile, map[string]any, error) {
+func (refreshingPlugin) ValidateAccountWithRefresh(context.Context, map[string]any) (*sign.Profile, map[string]any, error) {
 	return &sign.Profile{ExternalID: "ext-1", DisplayName: "刷新账号"}, map[string]any{"access_token": "refreshed-token"}, nil
 }
 func (refreshingPlugin) Execute(context.Context, *sign.Context) (*sign.Result, error) {
@@ -741,7 +741,7 @@ func TestAccountUpdateIsAtomicOnCredentialFailure(t *testing.T) {
 	accountID := insertTestAccount(t, store, userID)
 	svc := &AccountService{store: store, registry: sign.NewRegistry(failingPlugin{})}
 
-	_, err := svc.Update(userID, accountID, map[string]any{
+	_, err := svc.Update(context.Background(), userID, accountID, map[string]any{
 		"display_name": "new-name",
 		"status":       "disabled",
 		"settings":     map[string]any{"schedule_mode": "auto"},
@@ -771,7 +771,7 @@ func TestCreatePersistsRefreshedCredentials(t *testing.T) {
 	cfg := &config.Config{AppKey: "base64:" + key, FingerprintKey: "fp", CredentialKeyVersion: 1}
 	svc := NewAccount(store, cfg, nil, sign.NewRegistry(refreshingPlugin{}))
 
-	out, err := svc.Create(userID, map[string]any{
+	out, err := svc.Create(context.Background(), userID, map[string]any{
 		"plugin_code": "tieba",
 		"credentials": map[string]any{"bduss": "raw"},
 	})
@@ -1047,7 +1047,7 @@ func (f liveRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 func TestLiveHeartbeatUsesPureUUIDAndRefreshesParams(t *testing.T) {
 	var gotForm url.Values
-	httpClient := sign.NewHTTP()
+	httpClient := sign.NewHTTPWithPrivateEndpoints()
 	httpClient.Client.Transport = liveRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(r.Body)
 		gotForm, _ = url.ParseQuery(string(body))
@@ -1089,7 +1089,7 @@ func TestLiveHeartbeatUsesPureUUIDAndRefreshesParams(t *testing.T) {
 }
 
 func TestLiveDiscoverUsesMedalInfo(t *testing.T) {
-	httpClient := sign.NewHTTP()
+	httpClient := sign.NewHTTPWithPrivateEndpoints()
 	httpClient.Client.Transport = liveRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -1113,7 +1113,7 @@ func TestLiveDiscoverUsesMedalInfo(t *testing.T) {
 
 func TestLiveHeartbeatSignsPHPOrderedPayload(t *testing.T) {
 	var gotForm url.Values
-	httpClient := sign.NewHTTP()
+	httpClient := sign.NewHTTPWithPrivateEndpoints()
 	httpClient.Client.Transport = liveRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(r.Body)
 		gotForm, _ = url.ParseQuery(string(body))
@@ -1215,7 +1215,7 @@ func TestCredentialFingerprintSpecialCase(t *testing.T) {
 	if fpA != fpB {
 		t.Fatal("sport 指纹应仅依赖用户名（密码不同不应改变指纹）")
 	}
-	want, _ := secure.Fingerprint("fp-secret", map[string]any{"username": "+8613800138000"})
+	want, _ := secure.Fingerprint("fp-secret", map[string]any{"plugin_code": "sport", "username": "+8613800138000"})
 	if fpA != want {
 		t.Fatalf("sport 手机号应补 +86，得到 %s 期望 %s", fpA, want)
 	}
@@ -1267,12 +1267,239 @@ func TestRecomputeCredentialFingerprintsMigratesLegacy(t *testing.T) {
 	if err := store.Read.Get(&fp, `SELECT fingerprint FROM TF_plugin_credentials WHERE account_id=?`, accountID); err != nil {
 		t.Fatal(err)
 	}
-	want, _ := secure.Fingerprint("fp-secret", map[string]any{"username": "+8613800138000"})
+	want, _ := secure.Fingerprint("fp-secret", map[string]any{"plugin_code": "sport", "username": "+8613800138000"})
 	if fp != want {
 		t.Fatalf("迁移后指纹不正确: got %s want %s", fp, want)
 	}
 	again, err := svc.RecomputeCredentialFingerprints()
 	if err != nil || again != 0 {
 		t.Fatalf("重复执行应幂等（0 条），实际 updated=%d err=%v", again, err)
+	}
+}
+
+func TestFingerprintMigrationRunsAfterRecompute(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	cfg := &config.Config{AppKey: "base64:" + key, FingerprintKey: "fp-secret", CredentialKeyVersion: 1}
+	svc := NewAccount(store, cfg, nil, sign.NewRegistry(refreshingPlugin{}))
+	creds := map[string]any{"username": "13800138000", "password": "p"}
+	accountIDs := make([]int64, 0, 2)
+	for _, plugin := range []string{"sport", "cloud189"} {
+		now := database.Now()
+		res, err := store.Write.Exec(`INSERT INTO TF_plugin_accounts(user_id, plugin_code, status, created_at, updated_at)
+			VALUES(?, ?, 'active', ?, ?)`, userID, plugin, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		accountIDs = append(accountIDs, id)
+		tx, err := store.Write.Beginx()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.writeCredential(tx, plugin, id, creds); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 还原旧库状态：非唯一索引、重复指纹、迁移版本尚未应用。
+	if _, err := store.Write.Exec(`DROP INDEX idx_credential_fingerprint`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`UPDATE TF_plugin_credentials SET fingerprint='legacy-same'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`CREATE INDEX idx_credential_fingerprint ON TF_plugin_credentials(fingerprint)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`DELETE FROM schema_migrations WHERE version = 4`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatalf("旧库升级不应在重算指纹前建唯一索引: %v", err)
+	}
+	updated, err := svc.RecomputeCredentialFingerprints()
+	if err != nil {
+		t.Fatalf("重算应成功: %v", err)
+	}
+	if updated != 2 {
+		t.Fatalf("应重算 2 条指纹，实际 %d", updated)
+	}
+	var indexSQL string
+	if err := store.Read.Get(&indexSQL, `SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_credential_fingerprint'`); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ToUpper(indexSQL), "UNIQUE") {
+		t.Fatalf("重算后应建立唯一索引: %s", indexSQL)
+	}
+	var count int
+	if err := store.Read.Get(&count, `SELECT COUNT(DISTINCT fingerprint) FROM TF_plugin_credentials WHERE account_id IN (?,?)`, accountIDs[0], accountIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("不同插件账号的指纹应不同，实际 %d 个", count)
+	}
+}
+
+func TestFingerprintRecomputeRejectsDuplicates(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{11}, 32))
+	cfg := &config.Config{AppKey: "base64:" + key, FingerprintKey: "fp-secret", CredentialKeyVersion: 1}
+	svc := NewAccount(store, cfg, nil, sign.NewRegistry(refreshingPlugin{}))
+	if _, err := store.Write.Exec(`DROP INDEX idx_credential_fingerprint`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write.Exec(`CREATE INDEX idx_credential_fingerprint ON TF_plugin_credentials(fingerprint)`); err != nil {
+		t.Fatal(err)
+	}
+	creds := map[string]any{"username": "13900139000", "password": "p"}
+	for i := 0; i < 2; i++ {
+		now := database.Now()
+		res, err := store.Write.Exec(`INSERT INTO TF_plugin_accounts(user_id, plugin_code, status, created_at, updated_at)
+			VALUES(?, 'sport', 'active', ?, ?)`, userID, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		tx, err := store.Write.Beginx()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.writeCredential(tx, "sport", id, creds); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.RecomputeCredentialFingerprints(); err == nil {
+		t.Fatal("重算后存在重复指纹时必须失败并回滚")
+	}
+	var indexSQL string
+	if err := store.Read.Get(&indexSQL, `SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_credential_fingerprint'`); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToUpper(indexSQL), "UNIQUE") {
+		t.Fatalf("失败的迁移不应留下唯一索引: %s", indexSQL)
+	}
+}
+
+func TestCredentialDecryptFallsBackToKeyHistory(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	key1 := bytes.Repeat([]byte{21}, 32)
+	key2 := bytes.Repeat([]byte{22}, 32)
+	cfg1 := &config.Config{AppKey: "base64:" + base64.StdEncoding.EncodeToString(key1), FingerprintKey: "fp-secret", CredentialKeyVersion: 1}
+	svc1 := NewAccount(store, cfg1, nil, sign.NewRegistry(refreshingPlugin{}))
+	tx, err := store.Write.Beginx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc1.writeCredential(tx, "tieba", accountID, map[string]any{"bduss": "old-secret"}); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg2 := &config.Config{
+		AppKey:         "base64:" + base64.StdEncoding.EncodeToString(key2),
+		AppKeyHistory:  map[int]string{1: "base64:" + base64.StdEncoding.EncodeToString(key1)},
+		FingerprintKey: "fp-secret", CredentialKeyVersion: 2,
+	}
+	svc2 := NewAccount(store, cfg2, nil, sign.NewRegistry(refreshingPlugin{}))
+	acc := model.PluginAccount{ID: accountID, PluginCode: "tieba"}
+	got, err := svc2.DecryptedCredential(&acc)
+	if err != nil {
+		t.Fatalf("旧密钥版本凭据应可解密: %v", err)
+	}
+	if str(got["bduss"]) != "old-secret" {
+		t.Fatalf("解密内容不正确: %#v", got)
+	}
+}
+
+func TestRecomputeCredentialFingerprintsHandlesAllCredentialTypes(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	keyHex := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{23}, 32))
+	cfg := &config.Config{AppKey: "base64:" + keyHex, FingerprintKey: "fp-secret", CredentialKeyVersion: 1}
+	svc := NewAccount(store, cfg, nil, sign.NewRegistry(refreshingPlugin{}))
+	key, err := secure.DecodeKey(cfg.AppKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := database.Now()
+	for _, item := range []struct{ typ, bduss string }{{"cookie", "cookie-secret"}, {"token", "token-secret"}} {
+		plain, _ := marshalNoEscape(map[string]any{"bduss": item.bduss})
+		aad := fmt.Sprintf("tieba:%d:%s", accountID, item.typ)
+		cipherText, nonce, err := secure.Seal(key, []byte(plain), []byte(aad))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Write.Exec(`INSERT INTO TF_plugin_credentials
+			(account_id, credential_type, payload_cipher, nonce, key_version, fingerprint, verified_at, created_at, updated_at)
+			VALUES(?,?,?,?,1,?,?,?,?)`, accountID, item.typ, cipherText, nonce, "legacy-"+item.typ, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updated, err := svc.RecomputeCredentialFingerprints()
+	if err != nil {
+		t.Fatalf("重算所有凭据类型失败: %v", err)
+	}
+	if updated != 2 {
+		t.Fatalf("应同时重算 2 条凭据，实际 %d", updated)
+	}
+}
+
+func TestCompleteTaskDoesNotOverwriteCancelledRun(t *testing.T) {
+	store := newTestStore(t)
+	userID := insertTestUser(t, store)
+	accountID := insertTestAccount(t, store, userID)
+	now := database.Now()
+	res, err := store.Write.Exec(`INSERT INTO TF_sign_tasks
+		(task_no, user_id, account_id, plugin_code, queue_name, action, trigger_type, schedule_date,
+		 status, attempts, max_attempts, locked_by, locked_at, created_at, updated_at)
+		VALUES('cancel-race', ?, ?, 'tieba', 'default', 'daily_sign', 'schedule', ?, 'running', 1, 24, 'worker-1', ?, ?, ?)`,
+		userID, accountID, now[:10], now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := res.LastInsertId()
+	runRes, err := store.Write.Exec(`INSERT INTO TF_sign_runs
+		(run_no, task_id, attempt_no, plugin_code, status, started_at, created_at)
+		VALUES('run-cancel-race', ?, 1, 'tieba', 'running', ?, ?)`, taskID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, _ := runRes.LastInsertId()
+	var task model.SignTask
+	if err := store.Read.Get(&task, `SELECT * FROM TF_sign_tasks WHERE id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟取消请求在 worker 写回结果前把 task 更新为 cancelled。
+	if _, err := store.Write.Exec(`UPDATE TF_sign_tasks SET status='cancelled', finished_at=?, locked_at=NULL, locked_by=NULL, updated_at=? WHERE id=?`,
+		now, now, taskID); err != nil {
+		t.Fatal(err)
+	}
+	svc := &TaskService{store: store, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	svc.completeTask(&task, runID, nil, &sign.Result{}, time.Now(), &progressReporter{svc: svc, task: &task, runID: runID})
+	var got struct {
+		Status    string  `db:"status"`
+		ErrorCode *string `db:"error_code"`
+	}
+	if err := store.Read.Get(&got, `SELECT status, error_code FROM TF_sign_runs WHERE id=?`, runID); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "cancelled" || got.ErrorCode == nil || *got.ErrorCode != "TASK_CANCELLED" {
+		t.Fatalf("已取消任务的 run 不应被改成成功/失败: %+v", got)
 	}
 }

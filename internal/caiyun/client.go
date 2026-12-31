@@ -157,14 +157,16 @@ type Client struct {
 	breaker *circuitBreaker
 	ep      Endpoints
 
-	userAgent  string
-	clientInfo string
-	deviceInfo string
-	deviceID   string
-	smid       string
-	model      DeviceModel
-	netType    string
-	sourceID   string
+	customHTTP   bool
+	allowPrivate bool
+	userAgent    string
+	clientInfo   string
+	deviceInfo   string
+	deviceID     string
+	smid         string
+	model        DeviceModel
+	netType      string
+	sourceID     string
 
 	auth       string // Basic 之后的 base64 片段
 	jwtToken   string
@@ -190,11 +192,17 @@ func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
 			c.hc = hc
+			c.customHTTP = true
 			if hc.Jar != nil {
 				c.jar = hc.Jar
 			}
 		}
 	}
+}
+
+// WithAllowPrivateEndpoints 允许连接回环/内网地址，仅供测试注入 httptest 服务使用。
+func WithAllowPrivateEndpoints() Option {
+	return func(c *Client) { c.allowPrivate = true }
 }
 
 // WithDeviceIdentity 注入一套确定的设备身份。
@@ -287,6 +295,9 @@ func NewClient(options ...Option) *Client {
 			apply(c)
 		}
 	}
+	if c.allowPrivate && !c.customHTTP {
+		c.hc.Transport = sharedPrivateTransport()
+	}
 	if c.userAgent == "" {
 		c.applyDeviceIdentity(FallbackDeviceIdentity(PickDeviceModel(nil)))
 	}
@@ -294,20 +305,33 @@ func NewClient(options ...Option) *Client {
 }
 
 var (
-	transportOnce sync.Once
-	transport     *http.Transport
+	transportOnce        sync.Once
+	transport            *http.Transport
+	privateTransportOnce sync.Once
+	privateTransport     *http.Transport
 )
 
-// sharedTransport 复用连接池，并对域名做 IPv4 优先解析：
-// 上游对同 IP 的并发连接敏感，先把不可达的 IPv6 排除掉可以避免变更请求被重发。
+// sharedTransport 复用连接池，并对域名做 IPv4 优先解析，同时沿用
+// sign 包的出站安全策略（拒绝内网目标与 DNS 解析后的私网地址）。
 func sharedTransport() *http.Transport {
 	transportOnce.Do(func() {
 		clone := http.DefaultTransport.(*http.Transport).Clone()
-		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-		clone.DialContext = ipv4FirstDialer(dialer.DialContext)
+		clone.Proxy = nil
+		clone.DialContext = ipv4FirstDialer(sign.SafeDialContext)
 		transport = clone
 	})
 	return transport
+}
+
+// sharedPrivateTransport 仅供测试：保留 IPv4 优先拨号，但不拦截回环地址。
+func sharedPrivateTransport() *http.Transport {
+	privateTransportOnce.Do(func() {
+		clone := http.DefaultTransport.(*http.Transport).Clone()
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		clone.DialContext = ipv4FirstDialer(dialer.DialContext)
+		privateTransport = clone
+	})
+	return privateTransport
 }
 
 func ipv4FirstDialer(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {

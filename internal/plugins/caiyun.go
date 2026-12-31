@@ -64,18 +64,18 @@ func (p *Caiyun) CredentialRules() []sign.CredentialRule {
 
 func (p *Caiyun) SupportedActions() []string { return []string{caiyunActionSign} }
 
-func (p *Caiyun) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
-	profile, _, err := p.ValidateAccountWithRefresh(creds)
+func (p *Caiyun) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
+	profile, _, err := p.ValidateAccountWithRefresh(ctx, creds)
 	return profile, err
 }
 
 // ValidateAccountWithRefresh 校验账号并把刷新后的登录态一起交回，由上层加密落库。
-func (p *Caiyun) ValidateAccountWithRefresh(creds map[string]any) (*sign.Profile, map[string]any, error) {
-	session, err := p.openSession(context.Background(), creds)
+func (p *Caiyun) ValidateAccountWithRefresh(ctx context.Context, creds map[string]any) (*sign.Profile, map[string]any, error) {
+	session, err := p.openSession(ctx, creds)
 	if err != nil {
 		return nil, nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	info, err := session.signInWithJWTRecovery(ctx, func() (*caiyun.SignInState, error) {
 		return session.client.SignInInfo(ctx)
@@ -195,34 +195,9 @@ func caiyunAuthorizationNeedsRefresh(expireAt int64, now time.Time) bool {
 	return expireAt <= now.Add(caiyunAuthorizationRefreshLead).UnixMilli()
 }
 
-type caiyunCachedAuthorization struct {
-	Authorization string
-	ExpireAt      int64
-}
-
-var caiyunAuthorizationCache sync.Map
-var caiyunRefreshLocks sync.Map
-
-func caiyunRefreshLock(phone string) *sync.Mutex {
-	value, _ := caiyunRefreshLocks.LoadOrStore(phone, &sync.Mutex{})
-	return value.(*sync.Mutex)
-}
-
-func caiyunLatestAuthorization(phone string, current *caiyun.Credentials) *caiyun.Credentials {
-	value, ok := caiyunAuthorizationCache.Load(phone)
-	if !ok {
-		return current
-	}
-	entry, ok := value.(caiyunCachedAuthorization)
-	if !ok || entry.ExpireAt <= current.ExpireAt {
-		return current
-	}
-	parsed, err := caiyun.ParseAuthorization(entry.Authorization)
-	if err != nil {
-		return current
-	}
-	return parsed
-}
+// 刷新 authorization 时只做进程内串行化，不跨请求缓存或复用任何凭据。
+// 刷新后的凭据只通过本次结果回写数据库，避免不同用户/账号之间互相覆盖。
+var caiyunRefreshMu sync.Mutex
 
 // openSession 完成「凭据解析 + 设备指纹 + 登录态」三件事。
 func (p *Caiyun) openSession(ctx context.Context, creds map[string]any) (*caiyunSession, error) {
@@ -234,7 +209,6 @@ func (p *Caiyun) openSession(ctx context.Context, creds map[string]any) (*caiyun
 	if err != nil {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "authorization 无效："+err.Error(), 422)
 	}
-	auth = caiyunLatestAuthorization(auth.Phone, auth)
 	cloned["authorization"] = auth.Authorization
 
 	client, err := p.newClient(cloned)
@@ -416,18 +390,8 @@ func (s *caiyunSession) tryRefreshAuthorization(ctx context.Context) bool {
 		return false
 	}
 	s.refreshTried = true
-	lock := caiyunRefreshLock(s.phone)
-	lock.Lock()
-	defer lock.Unlock()
-	if latest := caiyunLatestAuthorization(s.phone, s.auth); latest != s.auth {
-		s.auth = latest
-		s.client.SetAuth(latest.AuthBase64)
-		s.creds["authorization"] = latest.Authorization
-		delete(s.creds, "jwt_token")
-		delete(s.creds, "jwt_token_expires_at")
-		s.changed = true
-		return true
-	}
+	caiyunRefreshMu.Lock()
+	defer caiyunRefreshMu.Unlock()
 	refreshCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	// x-yun-uni 是上游识别租户的头；从既存 JWT 里取，取不到就留空（旧行为）。
@@ -443,7 +407,6 @@ func (s *caiyunSession) tryRefreshAuthorization(ctx context.Context) bool {
 	s.auth = parsed
 	s.client.SetAuth(parsed.AuthBase64)
 	s.creds["authorization"] = parsed.Authorization
-	caiyunAuthorizationCache.Store(s.phone, caiyunCachedAuthorization{Authorization: parsed.Authorization, ExpireAt: parsed.ExpireAt})
 	// 凭据已替换，旧 JWT 不能跨凭据继续使用；交给 bootstrapLogin 重新换票。
 	delete(s.creds, "jwt_token")
 	delete(s.creds, "jwt_token_expires_at")

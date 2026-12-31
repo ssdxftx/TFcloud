@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -47,6 +48,17 @@ func (s *Server) qqVerification(w http.ResponseWriter, r *http.Request) {
 // ---------- 安装 ----------
 
 func (s *Server) installStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.Cfg.IsInstalled() {
+		token := r.Header.Get("X-Install-Token")
+		if token == "" || s.Install.VerifyToken(token) != nil {
+			respond.OK(w, r, map[string]any{
+				"installed":              false,
+				"can_install":            false,
+				"install_token_required": true,
+			})
+			return
+		}
+	}
 	respond.OK(w, r, s.Install.Status())
 }
 
@@ -55,12 +67,21 @@ func (s *Server) installChecks(w http.ResponseWriter, r *http.Request) {
 		respond.Fail(w, r, respond.NewError("ALREADY_INSTALLED", "站点已完成安装", 409))
 		return
 	}
+	token := r.Header.Get("X-Install-Token")
+	if err := s.Install.VerifyToken(token); err != nil {
+		respond.Fail(w, r, err)
+		return
+	}
 	respond.OK(w, r, s.Install.Checks())
 }
 
 func (s *Server) installTestStorage(w http.ResponseWriter, r *http.Request) {
 	if s.Cfg.IsInstalled() {
 		respond.Fail(w, r, respond.NewError("ALREADY_INSTALLED", "站点已完成安装", 409))
+		return
+	}
+	if err := s.Install.VerifyToken(r.Header.Get("X-Install-Token")); err != nil {
+		respond.Fail(w, r, err)
 		return
 	}
 	respond.OK(w, r, s.Install.TestStorage())
@@ -155,6 +176,11 @@ func (s *Server) consumeRegistrationChallenge(r *http.Request, payload map[strin
 	if !truthyValue(site["registration_challenge_enabled"]) {
 		return nil
 	}
+	// 开启邮箱验证时，注册验证码的发送接口已经消费过一次人机验证；
+	// 最终注册由邮箱验证码证明控制权，不再重复要求第二个 challenge。
+	if truthyValue(site["registration_email_verification"]) && truthyValue(s.Settings.Group("mail")["enabled"]) {
+		return nil
+	}
 	id := strOf(payload["challenge_id"])
 	if id == "" {
 		return respond.NewError("HUMAN_VERIFICATION_REQUIRED", "请先完成人机验证", 422)
@@ -238,6 +264,17 @@ func (s *Server) registerEmailCodeIssue(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		respond.Fail(w, r, err)
 		return
+	}
+	if truthyValue(s.Settings.Group("site")["registration_challenge_enabled"]) {
+		id := strOf(payload["challenge_id"])
+		if id == "" {
+			respond.Fail(w, r, respond.NewError("HUMAN_VERIFICATION_REQUIRED", "请先完成人机验证", 422))
+			return
+		}
+		if err := s.Auth.ConsumeChallenge(id, "register", middleware.ClientIP(r), r.UserAgent()); err != nil {
+			respond.Fail(w, r, err)
+			return
+		}
 	}
 	out, err := s.Auth.IssueEmailCode(strOf(payload["email"]), middleware.ClientIP(r), "register")
 	if err != nil {
@@ -342,7 +379,8 @@ func (s *Server) testPush(w http.ResponseWriter, r *http.Request) {
 		if _, ok := err.(*respond.APIError); ok {
 			respond.Fail(w, r, err)
 		} else {
-			respond.Fail(w, r, respond.NewError("PUSH_DELIVERY_FAILED", err.Error(), 502))
+			s.Logger.Warn("test push failed", slog.String("error", err.Error()))
+			respond.Fail(w, r, respond.NewError("PUSH_DELIVERY_FAILED", "推送测试失败，请检查配置", 502))
 		}
 		return
 	}

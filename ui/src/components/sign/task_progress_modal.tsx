@@ -44,9 +44,9 @@ export default function TaskProgressModal ({ task, onClose }: TaskProgressModalP
     const tick = async () => {
       try {
         const [updated, recordPage] = await Promise.all([
-          apiRequest<SignTask>({ url: `/sign-tasks/${task.task_no}` }),
+          apiRequest<SignTask>({ url: `/sign-tasks/${encodeURIComponent(task.task_no)}` }),
           apiRequest<Paginated<SignRecord>>({
-            url: `/sign-tasks/${task.task_no}/records`,
+            url: `/sign-tasks/${encodeURIComponent(task.task_no)}/records`,
             params: { page: 1, per_page: 500 },
           }),
         ]);
@@ -143,7 +143,7 @@ export default function TaskProgressModal ({ task, onClose }: TaskProgressModalP
         <ModalFooter>
           <Button variant='light' onPress={onClose}>关闭</Button>
           {current && (
-            <Button color='primary' variant='flat' startContent={<LuEye />} onPress={() => { onClose(); navigate(`/TFYT/tasks/${current.task_no}`); }}>
+            <Button color='primary' variant='flat' startContent={<LuEye />} onPress={() => { onClose(); navigate(`/TFYT/tasks/${encodeURIComponent(current.task_no)}`); }}>
               查看完整明细
             </Button>
           )}

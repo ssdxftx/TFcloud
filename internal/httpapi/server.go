@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,6 +37,12 @@ type Server struct {
 // body 解析 JSON 请求体，空体返回空 map。
 func body(r *http.Request) (map[string]any, error) {
 	defer r.Body.Close()
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && r.ContentLength != 0 {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			return nil, respond.NewError("UNSUPPORTED_MEDIA_TYPE", "请求必须使用 application/json", 415)
+		}
+	}
 	out := map[string]any{}
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20))
 	if err := dec.Decode(&out); err != nil {

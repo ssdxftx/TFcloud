@@ -44,12 +44,12 @@ func (p *Uma) CredentialRules() []sign.CredentialRule {
 
 func (p *Uma) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *Uma) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *Uma) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	c := newUmaClient(p.http, creds)
 	if c.cookie == "" {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "缺少平台凭据：cookie", 422)
 	}
-	_, code, message, err := c.status(context.Background())
+	_, code, message, err := c.status(ctx)
 	if err != nil {
 		return nil, err
 	}

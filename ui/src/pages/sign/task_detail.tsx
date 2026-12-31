@@ -32,13 +32,14 @@ export default function TaskDetailPage ({ admin = false }: { admin?: boolean }) 
   const navigate = useNavigate();
   const apiBase = admin ? '/admin/sign-tasks' : '/sign-tasks';
   const backPath = admin ? '/TFYT/admin/tasks' : '/TFYT/tasks';
+  const taskNoPath = encodeURIComponent(taskNo);
 
   const load = useCallback(async () => {
     const [taskData, runRows, recordRows] = await Promise.all([
-      apiRequest<SignTask>({ url: `${apiBase}/${taskNo}` }),
-      apiRequest<Paginated<SignRun>>({ url: `${apiBase}/${taskNo}/runs`, params: { page: runPage, per_page: pageSize } }),
+      apiRequest<SignTask>({ url: `${apiBase}/${taskNoPath}` }),
+      apiRequest<Paginated<SignRun>>({ url: `${apiBase}/${taskNoPath}/runs`, params: { page: runPage, per_page: pageSize } }),
       apiRequest<Paginated<SignRecord>>({
-        url: `${apiBase}/${taskNo}/records`,
+        url: `${apiBase}/${taskNoPath}/records`,
         params: {
           page: recordPage,
           per_page: pageSize,
@@ -49,7 +50,7 @@ export default function TaskDetailPage ({ admin = false }: { admin?: boolean }) 
     setTask(taskData);
     setRuns(runRows);
     setRecords(recordRows);
-  }, [apiBase, recordPage, recordStatus, runPage, taskNo]);
+  }, [apiBase, recordPage, recordStatus, runPage, taskNoPath]);
 
   useEffect(() => {
     setLoading(true);
@@ -68,14 +69,14 @@ export default function TaskDetailPage ({ admin = false }: { admin?: boolean }) 
   const operate = async (action: 'retry' | 'cancel') => {
     setBusy(true);
     try {
-      const result = await apiRequest<SignTask>({ method: 'POST', url: `${apiBase}/${taskNo}/${action}` });
+      const result = await apiRequest<SignTask>({ method: 'POST', url: `${apiBase}/${taskNoPath}/${action}` });
       toast.success(action === 'retry'
         ? (admin
             ? (task?.plugin_code === 'tieba' ? '已创建任务，将重新获取当前关注的贴吧后执行' : '已创建完整重跑任务')
             : '任务已重新排队')
         : '任务已取消');
       if (admin && action === 'retry' && result.task_no !== taskNo) {
-        navigate(`/TFYT/admin/tasks/${result.task_no}`, { replace: true });
+        navigate(`/TFYT/admin/tasks/${encodeURIComponent(result.task_no)}`, { replace: true });
         return;
       }
       await load();

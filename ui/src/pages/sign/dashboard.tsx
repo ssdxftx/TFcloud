@@ -126,7 +126,7 @@ export default function DashboardPage () {
           <CardBody className='gap-1 px-3 pb-4'>
             {tasks.length === 0 && <p className='py-12 text-center text-sm text-default-400'>还没有签到任务</p>}
             {tasks.slice(0, 7).map((task) => (
-              <button key={task.task_no} className='group flex items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors duration-200 hover:bg-white/60 dark:hover:bg-white/[0.045]' onClick={() => navigate(`/TFYT/tasks/${task.task_no}`)}>
+              <button key={task.task_no} className='group flex items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors duration-200 hover:bg-white/60 dark:hover:bg-white/[0.045]' onClick={() => navigate(`/TFYT/tasks/${encodeURIComponent(task.task_no)}`)}>
                 <div className='min-w-0 flex-1'>
                   <p className='truncate text-sm font-medium'>{pluginNames[task.plugin_code] || task.plugin_code} · {actionNames[task.action] || task.action}</p>
                   <p className='mt-0.5 truncate text-xs text-default-400'>{shortTaskNo(task.task_no)} · {formatDateTime(task.created_at)}</p>

@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tfcloud/internal/database"
@@ -78,11 +80,12 @@ func ExtractToken(r *http.Request) string {
 }
 
 type Middleware struct {
-	Auth        Authenticator
-	Installed   func() bool
-	Maintenance func() bool
-	CORS        func() []string
-	Logger      *slog.Logger
+	Auth          Authenticator
+	Installed     func() bool
+	Maintenance   func() bool
+	CORS          func() []string
+	SecureCookies func() bool
+	Logger        *slog.Logger
 }
 
 func (m *Middleware) corsOrigins() []string {
@@ -181,7 +184,7 @@ func SecurityHeaders(next http.Handler) http.Handler {
 }
 
 // CSRF 使用双提交 Cookie：前端从非 HttpOnly Cookie 读取令牌并放入 X-CSRF-Token。
-func CSRF(next http.Handler) http.Handler {
+func (m *Middleware) CSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
@@ -193,7 +196,8 @@ func CSRF(next http.Handler) http.Handler {
 		}
 		if len(token) != 32 {
 			token = secure.RandomHex(16)
-			secureCookie := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+			secureCookie := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") ||
+				(m != nil && m.SecureCookies != nil && m.SecureCookies())
 			http.SetCookie(w, &http.Cookie{
 				Name:     CSRFCookie,
 				Value:    token,
@@ -203,7 +207,35 @@ func CSRF(next http.Handler) http.Handler {
 				MaxAge:   30 * 24 * 60 * 60,
 			})
 		}
-		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || csrfExempt(r.URL.Path) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if csrfExempt(r.URL.Path) {
+			if origin := requestOrigin(r); origin != "" {
+				allowed := false
+				if m != nil {
+					allowed, _ = m.originAllowed(origin)
+				}
+				if !allowed && !sameOriginHost(r, origin) {
+					respond.Fail(w, r, respond.NewError("CSRF_TOKEN_INVALID", "请求来源校验失败，请刷新页面后重试", 403))
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			// 豁免接口仍需阻止跨站请求：浏览器会为跨站 POST 提供 Sec-Fetch-Site；
+			// 对没有来源头但携带 Cookie 的请求保守拒绝，避免旧浏览器/代理下的登录
+			// CSRF。无 Cookie 的 API/CLI 请求不受影响。
+			fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+			if fetchSite != "" && fetchSite != "same-origin" && fetchSite != "none" {
+				respond.Fail(w, r, respond.NewError("CSRF_TOKEN_INVALID", "请求来源校验失败，请刷新页面后重试", 403))
+				return
+			}
+			if fetchSite == "" && r.Header.Get("Cookie") != "" {
+				respond.Fail(w, r, respond.NewError("CSRF_TOKEN_INVALID", "请求来源校验失败，请刷新页面后重试", 403))
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -235,6 +267,35 @@ func csrfExempt(path string) bool {
 	default:
 		return false
 	}
+}
+
+func requestOrigin(r *http.Request) string {
+	// 存在的 Origin 头必须参与校验；"null" 不能被当作“没有 Origin”而回退到 Referer。
+	for _, raw := range r.Header.Values("Origin") {
+		if origin := strings.TrimSpace(raw); origin != "" {
+			return origin
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("Referer"))
+}
+
+func sameOriginHost(r *http.Request, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if forwardedProto := r.Header.Get("X-Forwarded-Proto"); forwardedProto != "" {
+		if first := strings.TrimSpace(strings.Split(forwardedProto, ",")[0]); strings.EqualFold(first, "https") {
+			scheme = "https"
+		}
+	}
+	return strings.EqualFold(u.Scheme, scheme)
 }
 
 // InstallGuard 在未安装时把除安装接口外的请求挡在门外。
@@ -349,23 +410,47 @@ func ClientIP(r *http.Request) string {
 	if !isTrustedProxy(host) {
 		return host
 	}
-	if v := forwardedIP(r.Header.Get("CF-Connecting-IP")); v != "" {
-		return v
+	if trustCloudflare.Load() {
+		if v := forwardedIP(r.Header.Get("CF-Connecting-IP")); v != "" {
+			return v
+		}
 	}
 	if v := forwardedIP(r.Header.Get("X-Real-IP")); v != "" {
 		return v
 	}
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		first := v
-		if idx := strings.Index(v, ","); idx > 0 {
-			first = v[:idx]
-		}
-		if value := forwardedIP(first); value != "" {
-			return value
-		}
+	if v := forwardedClientIP(r); v != "" {
+		return v
 	}
 	return host
 }
+
+// forwardedClientIP 从 X-Forwarded-For 右侧开始剥离可信代理，返回最靠近服务端
+// 的不可信地址；最左侧值可能由客户端伪造，不能直接采用。
+func forwardedClientIP(r *http.Request) string {
+	var hops []string
+	for _, value := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(value, ",") {
+			if hop := strings.TrimSpace(part); hop != "" {
+				hops = append(hops, hop)
+			}
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip := forwardedIP(hops[i])
+		if ip == "" {
+			return ""
+		}
+		if !isTrustedProxy(ip) {
+			return ip
+		}
+	}
+	return ""
+}
+
+var trustCloudflare atomic.Bool
+
+// SetTrustCloudflare 仅在确实部署在 Cloudflare 后面且显式开启时信任 CF-Connecting-IP。
+func SetTrustCloudflare(enabled bool) { trustCloudflare.Store(enabled) }
 
 func forwardedIP(value string) string {
 	value = strings.TrimSpace(value)
@@ -395,9 +480,17 @@ func isTrustedProxy(host string) bool {
 
 // RateLimiter 是进程内的固定窗口限流，用于登录/验证码等敏感接口。
 type RateLimiter struct {
-	store  *database.Store
-	window time.Duration
-	limit  int
+	store       *database.Store
+	window      time.Duration
+	limit       int
+	mu          sync.Mutex
+	local       map[string]localWindow
+	lastCleanup time.Time
+}
+
+type localWindow struct {
+	count int
+	reset time.Time
 }
 
 func NewRateLimiter(store *database.Store, limit int, window time.Duration) *RateLimiter {
@@ -420,10 +513,53 @@ func (l *RateLimiter) Allow(key string) bool {
 		RETURNING count`,
 		key, reset, database.Now(), database.Now(), database.Now())
 	if err != nil {
-		// 数据库异常时优先保证可用性；认证本身会继续做账号/密码校验。
-		return true
+		// 数据库异常时退化为进程内固定窗口限流，避免敏感接口完全失去保护。
+		slog.Warn("rate limiter database unavailable; using in-memory fallback", slog.String("error", err.Error()))
+		return l.allowLocal(key, now)
+	}
+	l.mu.Lock()
+	needCleanup := l.lastCleanup.IsZero() || now.Sub(l.lastCleanup) >= 5*time.Minute
+	if needCleanup {
+		l.lastCleanup = now
+	}
+	l.mu.Unlock()
+	if needCleanup {
+		_, _ = l.store.Write.Exec(`DELETE FROM TF_rate_limits WHERE reset_at <= ?`, database.Ts(now))
 	}
 	return count <= l.limit
+}
+
+func (l *RateLimiter) allowLocal(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.local == nil {
+		l.local = map[string]localWindow{}
+	}
+	if len(l.local) >= 4096 {
+		for k, window := range l.local {
+			if !window.reset.After(now) {
+				delete(l.local, k)
+			}
+		}
+		// 清理过期窗口后仍达到上限时，淘汰最早到期的窗口，保证内存有界。
+		for len(l.local) >= 4096 {
+			var oldestKey string
+			var oldestReset time.Time
+			for k, window := range l.local {
+				if oldestKey == "" || window.reset.Before(oldestReset) {
+					oldestKey, oldestReset = k, window.reset
+				}
+			}
+			delete(l.local, oldestKey)
+		}
+	}
+	window := l.local[key]
+	if window.reset.IsZero() || !window.reset.After(now) {
+		window = localWindow{count: 0, reset: now.Add(l.window)}
+	}
+	window.count++
+	l.local[key] = window
+	return window.count <= l.limit
 }
 
 // Limit 返回按 IP + scope 限流的中间件。

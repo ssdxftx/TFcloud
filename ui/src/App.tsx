@@ -13,7 +13,6 @@ import SignLayout from '@/layouts/sign_layout';
 const HomePage = lazy(() => import('@/pages/home'));
 const LoginPage = lazy(() => import('@/pages/web_login'));
 const RegisterPage = lazy(() => import('@/pages/web_register'));
-const QqRegisterPage = lazy(() => import('@/pages/qq_register'));
 const ForgotPasswordPage = lazy(() => import('@/pages/forgot_password'));
 const InstallPage = lazy(() => import('@/pages/install'));
 const DashboardPage = lazy(() => import('@/pages/sign/dashboard'));
@@ -80,7 +79,7 @@ function LegacyConsoleRedirect () {
   return <Navigate to={`/TFYT${legacyPath}${location.search}`} replace />;
 }
 
-const maintenanceAllowedPaths = ['/login', '/register', '/qq-register', '/forgot-password', '/install'];
+const maintenanceAllowedPaths = ['/login', '/register', '/forgot-password', '/install'];
 
 function MaintenanceGate ({ children }: { children: React.ReactNode }) {
   const site = useSite();
@@ -117,7 +116,6 @@ export default function App () {
             <Route path='/install' element={<InstallPage />} />
             <Route path='/login' element={<LoginPage />} />
             <Route path='/register' element={<RegisterPage />} />
-            <Route path='/qq-register' element={<QqRegisterPage />} />
             <Route path='/forgot-password' element={<ForgotPasswordPage />} />
             <Route path='/web_login' element={<Navigate to='/login' replace />} />
             <Route element={<ProtectedRoute />}>

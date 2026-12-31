@@ -3,9 +3,8 @@ import { CardBody, CardHeader } from '@heroui/card';
 import { Input } from '@heroui/input';
 import { Tab, Tabs } from '@heroui/tabs';
 import { motion } from 'motion/react';
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { toast } from 'react-hot-toast';
-import { FaQq } from 'react-icons/fa';
 import { IoKeyOutline, IoMailOutline, IoPersonOutline } from 'react-icons/io5';
 import { useNavigate } from 'react-router-dom';
 
@@ -18,7 +17,6 @@ import { ThemeSwitch } from '@/components/theme-switch';
 import { useSignAuth } from '@/contexts/auth';
 import { useSite } from '@/contexts/site';
 import PureLayout from '@/layouts/pure';
-import type { QqLoginStart } from '@/types/sign';
 import { errorMessage } from '@/utils/sign';
 
 const inputClassNames = {
@@ -52,9 +50,7 @@ export default function WebLoginPage () {
   const [submitting, setSubmitting] = useState(false);
   const [challengeId, setChallengeId] = useState<string | null>(null);
   const [challengeVersion, setChallengeVersion] = useState(0);
-  const [qqSubmitting, setQqSubmitting] = useState(false);
-  const qqCallbackHandled = useRef(false);
-  const { login, loginWithEmailCode, loginWithQqExchange, isAuthenticated } = useSignAuth();
+  const { login, loginWithEmailCode, isAuthenticated } = useSignAuth();
   const site = useSite();
   const navigate = useNavigate();
 
@@ -67,55 +63,6 @@ export default function WebLoginPage () {
     const timer = window.setInterval(() => setCooldown((value) => Math.max(0, value - 1)), 1000);
     return () => window.clearInterval(timer);
   }, [cooldown]);
-
-  useEffect(() => {
-    if (qqCallbackHandled.current) return;
-    const parameters = new URLSearchParams(window.location.search);
-    const exchangeCode = parameters.get('qq_code');
-    const qqError = parameters.get('qq_error');
-    if (!exchangeCode && !qqError) return;
-    qqCallbackHandled.current = true;
-    window.history.replaceState({}, '', window.location.pathname);
-    if (qqError) {
-      const messages: Record<string, string> = {
-        QQ_LOGIN_CANCELLED: '已取消 QQ 登录',
-        QQ_LOGIN_STATE_INVALID: 'QQ 登录已过期，请重新尝试',
-        QQ_LOGIN_NOT_LINKED: '该 QQ 尚未绑定平台账号',
-        QQ_LOGIN_UNAVAILABLE: 'QQ 快捷登录暂不可用',
-        QQ_ALREADY_LINKED: '该 QQ 已绑定其他账号',
-      };
-      toast.error(messages[qqError] || 'QQ 登录失败，请重试');
-      return;
-    }
-    setQqSubmitting(true);
-    loginWithQqExchange(exchangeCode as string)
-      .then((result) => {
-        if ('requires_profile_completion' in result) {
-          sessionStorage.setItem('tf-qq-onboarding', JSON.stringify(result));
-          navigate('/qq-register', { replace: true });
-          return;
-        }
-        toast.success('QQ 登录成功');
-        navigate('/TFYT', { replace: true });
-      })
-      .catch((error) => toast.error(errorMessage(error)))
-      .finally(() => setQqSubmitting(false));
-  }, [loginWithQqExchange, navigate]);
-
-  const startQqLogin = async () => {
-    setQqSubmitting(true);
-    try {
-      const result = await apiRequest<QqLoginStart>({
-        method: 'POST',
-        url: '/auth/qq/start',
-        data: { return_url: `${window.location.origin}${window.location.pathname}` },
-      });
-      window.location.assign(result.authorization_url);
-    } catch (error) {
-      toast.error(errorMessage(error));
-      setQqSubmitting(false);
-    }
-  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -276,32 +223,10 @@ export default function WebLoginPage () {
                     )}
                     {loginMode === 'password' ? '登录' : '邮箱验证码登录'}
                   </Button>
-                  {site.qq_login_enabled && (
-                    <div className='space-y-4 pt-1'>
-                      <div className='flex items-center gap-3 text-xs text-default-400'>
-                        <span className='h-px flex-1 bg-default-200' />
-                        <span>其他登录方式</span>
-                        <span className='h-px flex-1 bg-default-200' />
-                      </div>
-                      <Button
-                        className='w-full border-sky-200 bg-sky-50/70 text-sky-600 dark:border-sky-500/20 dark:bg-sky-500/10 dark:text-sky-300'
-                        isDisabled={submitting}
-                        isLoading={qqSubmitting}
-                        radius='full'
-                        size='lg'
-                        startContent={!qqSubmitting ? <FaQq className='text-lg' /> : undefined}
-                        type='button'
-                        variant='bordered'
-                        onPress={() => void startQqLogin()}
-                      >
-                        QQ 快捷登录 / 创建账号
-                      </Button>
-                    </div>
-                  )}
                   {site.registration_enabled && (
                     <Button
                       className='w-full'
-                      isDisabled={submitting || qqSubmitting}
+                      isDisabled={submitting}
                       radius='full'
                       type='button'
                       variant='light'
@@ -312,7 +237,7 @@ export default function WebLoginPage () {
                   )}
                   <Button
                     className='w-full'
-                    isDisabled={submitting || qqSubmitting}
+                    isDisabled={submitting}
                     radius='full'
                     type='button'
                     variant='light'

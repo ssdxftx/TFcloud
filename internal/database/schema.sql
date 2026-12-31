@@ -138,7 +138,7 @@ CREATE TABLE IF NOT EXISTS TF_plugin_credentials (
   updated_at      TEXT    NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uniq_credential_account_type ON TF_plugin_credentials(account_id, credential_type);
-CREATE INDEX IF NOT EXISTS idx_credential_fingerprint ON TF_plugin_credentials(fingerprint);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_credential_fingerprint ON TF_plugin_credentials(fingerprint);
 CREATE INDEX IF NOT EXISTS idx_credential_expiration ON TF_plugin_credentials(expires_at);
 
 CREATE TABLE IF NOT EXISTS TF_platform_auth_flows (

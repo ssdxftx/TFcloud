@@ -85,13 +85,23 @@ function isVideoBackground (url: string, type: 'auto' | 'image' | 'video') {
   return /\.(mp4|webm|ogg|ogv|mov|m4v|m3u8)(?:[?#].*)?$/i.test(url);
 }
 
+function safeMediaUrl (value: string) {
+  if (!value) return '';
+  try {
+    const url = new URL(value, window.location.origin);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
 export default function HomePage () {
   const [mobileOpen, setMobileOpen] = useState(false);
   const { isAuthenticated } = useSignAuth();
   const site = useSite();
   const primaryHref = isAuthenticated ? '/TFYT' : '/login';
   const primaryLabel = isAuthenticated ? '欢迎回来，进入控制台' : '登录';
-  const customBackground = site.home_background_url.trim();
+  const customBackground = safeMediaUrl(site.home_background_url.trim());
   const backgroundIsVideo = customBackground !== '' && isVideoBackground(customBackground, site.home_background_type);
 
   return (
@@ -107,16 +117,16 @@ export default function HomePage () {
             <Button as='a' href='#features' variant='light' className='text-white data-[hover=true]:bg-white/10'>功能特点</Button>
             <Button as='a' href='#new-features' variant='light' className='text-white data-[hover=true]:bg-white/10'>新特性</Button>
             <Button as='a' href='#platforms' variant='light' className='text-white data-[hover=true]:bg-white/10'>支持平台</Button>
-            <Button
-              as='a'
-              href='http://wpa.qq.com/msgrd?v=3&uin=1790716272&site=qq&menu=yes'
-              target='_blank'
-              rel='noreferrer'
-              variant='light'
-              className='text-white data-[hover=true]:bg-white/10'
-            >
-              联系站长
-            </Button>
+            {site.contact_email && (
+              <Button
+                as='a'
+                href={`mailto:${site.contact_email}`}
+                variant='light'
+                className='text-white data-[hover=true]:bg-white/10'
+              >
+                联系站长
+              </Button>
+            )}
           </nav>
 
           <div className='flex items-center gap-1'>

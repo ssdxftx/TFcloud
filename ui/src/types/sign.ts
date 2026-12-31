@@ -16,6 +16,7 @@ export interface User {
   daily_sign_email?: boolean;
   push_channel?: 'none' | 'wecom' | 'pushplus' | 'serverchan' | 'bark';
   push_token?: string;
+  push_token_configured?: boolean;
   has_password?: boolean;
   qq_binding?: {
     bound: boolean;
@@ -231,27 +232,9 @@ export interface SiteSettings {
   user_count?: number; today_signed_accounts?: number; today_signed_users?: number;
 }
 
-export interface QqLoginStart {
-  authorization_url: string;
-  provider: 'relay' | 'official';
-  expires_in: number;
-}
-
-export interface QqOnboarding {
-  requires_profile_completion: true;
-  onboarding_token: string;
-  qq_profile: { nickname: string; avatar: string };
-  expires_in: number;
-}
-
-export type QqExchangeResult = LoginResult | QqOnboarding;
-
 export interface InstallStatus {
   installed: boolean;
-  lock_exists: boolean;
-  env_exists: boolean;
   can_install: boolean;
-  restart_hint: string;
   install_token_required?: boolean;
 }
 

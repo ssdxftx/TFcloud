@@ -106,8 +106,8 @@ func TestRetryPolicy(t *testing.T) {
 	if retryDelaySeconds(100) != 900 {
 		t.Fatal("重试间隔应封顶 900 秒")
 	}
-	if extendedAttemptLimit(24, 24) != 25 {
-		t.Fatal("持续补签应抬高上限")
+	if extendedAttemptLimit(24, 24) != 24 {
+		t.Fatal("持续补签也不应超过全局上限")
 	}
 	if extendedAttemptLimit(2, 24) != 24 {
 		t.Fatal("不应降低原有上限")

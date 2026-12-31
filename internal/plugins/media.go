@@ -36,9 +36,9 @@ func (p *Netease) CredentialRules() []sign.CredentialRule {
 
 func (p *Netease) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *Netease) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *Netease) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	c := &neteaseClient{http: p.http, musicU: sign.ValueString(creds["music_u"]), csrf: sign.ValueString(creds["csrf"])}
-	return c.profile(context.Background())
+	return c.profile(ctx)
 }
 
 func (p *Netease) Execute(ctx context.Context, c *sign.Context) (*sign.Result, error) {
@@ -194,9 +194,9 @@ func (p *Iqiyi) SupportedActions() []string {
 	return []string{"vip_sign", "score_sign", "daily_tasks"}
 }
 
-func (p *Iqiyi) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *Iqiyi) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	c := &iqiyiClient{http: p.http, p00001: sign.ValueString(creds["p00001"]), p00003: sign.ValueString(creds["p00003"])}
-	return c.profile(context.Background())
+	return c.profile(ctx)
 }
 
 func (p *Iqiyi) Execute(ctx context.Context, c *sign.Context) (*sign.Result, error) {

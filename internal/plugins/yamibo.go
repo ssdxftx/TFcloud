@@ -31,18 +31,18 @@ func (p *Yamibo) CredentialRules() []sign.CredentialRule {
 
 func (p *Yamibo) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *Yamibo) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *Yamibo) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	c := newYamiboClient(p.http, creds)
 	if c.cookie == "" {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "缺少平台凭据：cookie", 422)
 	}
-	page, err := c.signPage(context.Background())
+	page, err := c.signPage(ctx)
 	if err != nil {
 		return nil, err
 	}
 	account := yamiboAccount(page.text, c.cookie)
 	if account.Username == "" {
-		if text, err := c.creditPage(context.Background()); err == nil {
+		if text, err := c.creditPage(ctx); err == nil {
 			account = mergeYamiboAccount(account, yamiboAccount(text, c.cookie))
 		}
 	}

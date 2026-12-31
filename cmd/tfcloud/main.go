@@ -98,6 +98,7 @@ func bootstrap() (*app, error) {
 		return nil, err
 	}
 	middleware.SetTrustedProxies(cfg.TrustedProxyCIDRs)
+	middleware.SetTrustCloudflare(cfg.TrustCloudflareIP)
 	store, err := database.Open(cfg.Database)
 	if err != nil {
 		return nil, err
@@ -128,9 +129,12 @@ func bootstrap() (*app, error) {
 	auth := service.NewAuth(store, cfg, settings, mail)
 	accounts := service.NewAccount(store, cfg, settings, registry)
 	if cfg.IsInstalled() {
-		if updated, err := accounts.RecomputeCredentialFingerprints(); err != nil {
-			log.Warn("重算凭据指纹失败", slog.String("error", err.Error()))
-		} else if updated > 0 {
+		updated, err := accounts.RecomputeCredentialFingerprints()
+		if err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("凭据指纹校验失败，拒绝启动: %w", err)
+		}
+		if updated > 0 {
 			log.Info("已按当前算法重算凭据指纹", slog.Int("updated", updated))
 		}
 	}
@@ -162,11 +166,10 @@ func runServe() {
 		Registry: a.registry, Logger: a.logger,
 	}
 	if !a.cfg.IsInstalled() {
-		if token, err := a.install.Token(); err != nil {
+		if _, err := a.install.Token(); err != nil {
 			a.logger.Error("install token unavailable", slog.String("error", err.Error()))
 		} else {
-			a.logger.Warn("site is not installed; use this one-time token in the installer",
-				slog.String("install_token", token))
+			a.logger.Warn("site is not installed; read the one-time token from the data directory's install.token file")
 		}
 	}
 
@@ -182,6 +185,7 @@ func runServe() {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      3 * time.Minute,
 		IdleTimeout:       90 * time.Second,
 	}
 

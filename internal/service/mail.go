@@ -66,6 +66,14 @@ func (m *MailService) config() (smtpConfig, error) {
 	if cfg.Port == 0 {
 		cfg.Port = 465
 	}
+	cfg.Encryption = strings.ToLower(strings.TrimSpace(cfg.Encryption))
+	if cfg.Encryption == "" {
+		if cfg.Port == 465 {
+			cfg.Encryption = "ssl"
+		} else {
+			cfg.Encryption = "tls"
+		}
+	}
 	if cfg.DailySummaryHour < 0 || cfg.DailySummaryHour > 23 {
 		cfg.DailySummaryHour = 23
 	}
@@ -85,8 +93,13 @@ func (m *MailService) sendOne(cfg smtpConfig, recipient, subject, html, text str
 		opts = append(opts, gomail.WithSSL())
 	case "tls":
 		opts = append(opts, gomail.WithTLSPolicy(gomail.TLSMandatory))
-	default:
+	case "none":
+		if cfg.Username != "" || cfg.Password != "" {
+			return "", fmt.Errorf("SMTP 明文连接不允许发送用户名或密码，请使用 TLS/SSL")
+		}
 		opts = append(opts, gomail.WithTLSPolicy(gomail.NoTLS))
+	default:
+		opts = append(opts, gomail.WithTLSPolicy(gomail.TLSMandatory))
 	}
 	client, err := gomail.NewClient(cfg.Host, opts...)
 	if err != nil {

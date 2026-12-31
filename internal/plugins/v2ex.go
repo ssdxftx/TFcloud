@@ -31,12 +31,12 @@ func (p *V2EX) CredentialRules() []sign.CredentialRule {
 
 func (p *V2EX) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *V2EX) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *V2EX) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	c := newV2EXClient(p.http, creds)
 	if c.cookie == "" {
 		return nil, sign.Fail("PLUGIN_CREDENTIAL_INVALID", "缺少平台凭据：cookie", 422)
 	}
-	_, _, _, text, err := c.mission(context.Background())
+	_, _, _, text, err := c.mission(ctx)
 	if err != nil {
 		return nil, err
 	}

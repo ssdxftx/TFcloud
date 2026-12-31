@@ -26,6 +26,8 @@ type Config struct {
 	StaticDist string
 
 	AppKey                string
+	AppKeyPrevious        []string
+	AppKeyHistory         map[int]string
 	CredentialKeyVersion  int
 	FingerprintKey        string
 	LegacyPasswordSalt    string
@@ -33,6 +35,7 @@ type Config struct {
 	SessionSecure         bool
 	CORSAllowedOrigins    []string
 	TrustedProxyCIDRs     []string
+	TrustCloudflareIP     bool
 	TaskLockTimeout       time.Duration
 	SignWorkerEnabled     bool
 	SignWorkerCount       int
@@ -62,21 +65,25 @@ func Load() (*Config, error) {
 	if files := existingEnvFiles(candidates); len(files) > 0 {
 		_ = godotenv.Load(files...)
 	}
+	appEnv := env("APP_ENV", "production")
 	c := &Config{
-		AppEnv:                env("APP_ENV", "production"),
+		AppEnv:                appEnv,
 		HTTPAddr:              env("HTTP_ADDR", ":8787"),
 		DataDir:               dataDir,
 		Database:              env("SQLITE_PATH", filepath.Join(dataDir, "tfcloud.db")),
 		UploadDir:             env("TF_UPLOAD_DIR", filepath.Join(dataDir, "uploads")),
 		StaticDist:            env("TF_STATIC_DIST", ""),
 		AppKey:                env("APP_KEY", ""),
+		AppKeyPrevious:        splitCSV(env("APP_KEY_PREVIOUS", "")),
+		AppKeyHistory:         parseKeyHistory(env("APP_KEY_HISTORY", "")),
 		CredentialKeyVersion:  envInt("CREDENTIAL_KEY_VERSION", 1),
 		FingerprintKey:        env("CREDENTIAL_FINGERPRINT_KEY", ""),
-		LegacyPasswordSalt:    env("LEGACY_PASSWORD_SALT", "qq1790716272"),
+		LegacyPasswordSalt:    env("LEGACY_PASSWORD_SALT", ""),
 		SessionTTL:            time.Duration(envInt("SESSION_TTL_DAYS", 30)) * 24 * time.Hour,
-		SessionSecure:         envBool("SESSION_SECURE", false),
+		SessionSecure:         envBool("SESSION_SECURE", strings.EqualFold(appEnv, "production")),
 		CORSAllowedOrigins:    splitCSV(env("CORS_ALLOWED_ORIGINS", "")),
 		TrustedProxyCIDRs:     splitCSV(env("TRUSTED_PROXY_CIDRS", "127.0.0.0/8,::1/128")),
+		TrustCloudflareIP:     envBool("TRUST_CLOUDFLARE_IP", false),
 		TaskLockTimeout:       time.Duration(envInt("TASK_LOCK_TIMEOUT_SECONDS", 7200)) * time.Second,
 		SignWorkerEnabled:     envBool("SIGN_WORKER_ENABLED", true),
 		SignWorkerCount:       envInt("SIGN_WORKER_COUNT", defaultWorkers()),
@@ -90,8 +97,8 @@ func Load() (*Config, error) {
 		MaintenanceEnabled:    envBool("MAINTENANCE_ENABLED", true),
 		RetentionDays:         envInt("TF_RETENTION_DAYS", 0),
 		AuditRetentionDays:    envInt("TF_AUDIT_RETENTION_DAYS", 365),
-		UpdateVersionURL:      env("UPDATE_VERSION_URL", "https://raw.githubusercontent.com/longfie/TFcloud/main/backend/VERSION"),
-		UpdatePageURL:         env("UPDATE_PAGE_URL", "https://github.com/longfie/TFcloud/releases"),
+		UpdateVersionURL:      env("UPDATE_VERSION_URL", "https://raw.githubusercontent.com/ssdxftx/TFcloud/main/backend/VERSION"),
+		UpdatePageURL:         env("UPDATE_PAGE_URL", "https://github.com/ssdxftx/TFcloud/releases"),
 		UpdateGithubToken:     env("UPDATE_GITHUB_TOKEN", ""),
 		InstallToken:          firstEnv("TF_INSTALL_TOKEN", "INSTALL_TOKEN"),
 	}
@@ -130,6 +137,8 @@ func (c *Config) Reload() {
 	c.FingerprintKey = fresh.FingerprintKey
 	c.SessionSecure = fresh.SessionSecure
 	c.CORSAllowedOrigins = fresh.CORSAllowedOrigins
+	c.AppKeyPrevious = fresh.AppKeyPrevious
+	c.AppKeyHistory = fresh.AppKeyHistory
 }
 
 // ApplyInstall 把安装向导刚刚写入的运行时配置同步到内存和进程环境。
@@ -152,6 +161,32 @@ func (c *Config) SecretKey() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.AppKey
+}
+
+// SecretKeyCandidates 返回按 key_version 选择的主密钥以及历史轮换密钥。
+// 解密时逐个尝试，保证轮换 APP_KEY 后旧密文仍可读取并在下次写入时迁移。
+func (c *Config) SecretKeyCandidates(version int) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	keys := make([]string, 0, 2+len(c.AppKeyPrevious))
+	seen := map[string]bool{}
+	add := func(key string) {
+		if key != "" && !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	if version > 0 {
+		add(c.AppKeyHistory[version])
+	}
+	add(c.AppKey)
+	for _, key := range c.AppKeyPrevious {
+		add(key)
+	}
+	for _, key := range c.AppKeyHistory {
+		add(key)
+	}
+	return keys
 }
 
 func (c *Config) FingerprintSecret() string {
@@ -266,6 +301,22 @@ func splitCSV(v string) []string {
 		if s := strings.TrimSpace(p); s != "" {
 			out = append(out, strings.TrimRight(s, "/"))
 		}
+	}
+	return out
+}
+
+func parseKeyHistory(v string) map[int]string {
+	out := map[int]string{}
+	for _, item := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' }) {
+		parts := strings.SplitN(strings.TrimSpace(item), ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		version, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil || version <= 0 || strings.TrimSpace(parts[1]) == "" {
+			continue
+		}
+		out[version] = strings.TrimSpace(parts[1])
 	}
 	return out
 }

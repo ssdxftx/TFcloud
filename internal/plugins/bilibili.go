@@ -52,9 +52,9 @@ func (p *Bilibili) SupportedActions() []string {
 	}
 }
 
-func (p *Bilibili) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
+func (p *Bilibili) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
 	c := newBilibiliClient(p.http, creds)
-	return c.profile(context.Background())
+	return c.profile(ctx)
 }
 
 func (p *Bilibili) Execute(ctx context.Context, c *sign.Context) (*sign.Result, error) {

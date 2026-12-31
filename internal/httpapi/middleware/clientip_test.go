@@ -30,8 +30,41 @@ func TestClientIPTrustsForwardedHeadersFromConfiguredProxy(t *testing.T) {
 	r2 := httptest.NewRequest("GET", "/", nil)
 	r2.RemoteAddr = "10.0.0.5:1234"
 	r2.Header.Set("CF-Connecting-IP", "9.9.9.9")
+	SetTrustCloudflare(true)
+	defer SetTrustCloudflare(false)
 	if got := ClientIP(r2); got != "9.9.9.9" {
-		t.Fatalf("已配置的内网代理应信任 CF 头，实际 %s", got)
+		t.Fatalf("显式开启后应信任 CF 头，实际 %s", got)
+	}
+}
+
+func TestClientIPUsesRightmostUntrustedForwardedHop(t *testing.T) {
+	SetTrustedProxies([]string{"127.0.0.0/8", "10.0.0.0/8"})
+	defer SetTrustedProxies([]string{"127.0.0.0/8", "::1/128"})
+
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:4321"
+	r.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.7")
+	if got := ClientIP(r); got != "203.0.113.7" {
+		t.Fatalf("应取最右侧不可信跳，实际 %s", got)
+	}
+
+	r2 := httptest.NewRequest("GET", "/", nil)
+	r2.RemoteAddr = "127.0.0.1:4321"
+	r2.Header.Set("X-Forwarded-For", "198.51.100.9, 10.0.0.2, 127.0.0.1")
+	if got := ClientIP(r2); got != "198.51.100.9" {
+		t.Fatalf("应跳过链中的可信代理，实际 %s", got)
+	}
+}
+
+func TestClientIPIgnoresCloudflareHeaderUnlessExplicitlyEnabled(t *testing.T) {
+	SetTrustedProxies([]string{"127.0.0.0/8"})
+	defer SetTrustedProxies([]string{"127.0.0.0/8", "::1/128"})
+	SetTrustCloudflare(false)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("CF-Connecting-IP", "9.9.9.9")
+	if got := ClientIP(r); got != "127.0.0.1" {
+		t.Fatalf("未显式开启时不应信任 CF 头，实际 %s", got)
 	}
 }
 

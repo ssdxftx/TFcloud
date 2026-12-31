@@ -4,9 +4,8 @@ import { Chip } from '@heroui/chip';
 import { Input } from '@heroui/input';
 import { Select, SelectItem } from '@heroui/select';
 import { Switch } from '@heroui/switch';
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { toast } from 'react-hot-toast';
-import { FaQq } from 'react-icons/fa';
 import {
   LuBellRing, LuCalendarDays, LuClock3, LuKeyRound, LuMail, LuShieldCheck, LuUserRound,
 } from 'react-icons/lu';
@@ -15,7 +14,7 @@ import { useNavigate } from 'react-router-dom';
 import { apiRequest } from '@/api/client';
 import { useSignAuth } from '@/contexts/auth';
 import { useSite } from '@/contexts/site';
-import type { PasswordCodeResponse, QqLoginStart, User } from '@/types/sign';
+import type { PasswordCodeResponse, User } from '@/types/sign';
 import { errorMessage, formatFullDateTime } from '@/utils/sign';
 
 export default function ProfilePage () {
@@ -31,12 +30,10 @@ export default function ProfilePage () {
   const [changing, setChanging] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [sendingEmailCode, setSendingEmailCode] = useState(false);
-  const [bindingQq, setBindingQq] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [emailCooldown, setEmailCooldown] = useState(0);
   const [codeTarget, setCodeTarget] = useState('');
   const [emailCodeTarget, setEmailCodeTarget] = useState('');
-  const qqCallbackHandled = useRef(false);
   const site = useSite();
   const navigate = useNavigate();
 
@@ -66,43 +63,6 @@ export default function ProfilePage () {
     const timer = window.setInterval(() => setEmailCooldown((value) => Math.max(0, value - 1)), 1000);
     return () => window.clearInterval(timer);
   }, [emailCooldown]);
-
-  useEffect(() => {
-    if (qqCallbackHandled.current) return;
-    const parameters = new URLSearchParams(window.location.search);
-    const bound = parameters.get('qq_bound');
-    const failure = parameters.get('qq_error');
-    if (!bound && !failure) return;
-    qqCallbackHandled.current = true;
-    window.history.replaceState({}, '', window.location.pathname);
-    if (bound === '1') {
-      void refreshUser();
-      toast.success('QQ 快捷登录已绑定');
-      return;
-    }
-    const messages: Record<string, string> = {
-      QQ_LOGIN_CANCELLED: '已取消 QQ 绑定',
-      QQ_LOGIN_STATE_INVALID: 'QQ 绑定请求已过期，请重新尝试',
-      QQ_LOGIN_UNAVAILABLE: 'QQ 快捷登录暂不可用',
-      QQ_ALREADY_LINKED: '该 QQ 已绑定其他平台账号',
-    };
-    toast.error(messages[failure || ''] || 'QQ 绑定失败，请重试');
-  }, [refreshUser]);
-
-  const bindQq = async () => {
-    setBindingQq(true);
-    try {
-      const result = await apiRequest<QqLoginStart>({
-        method: 'POST',
-        url: '/me/qq/start',
-        data: { return_url: `${window.location.origin}${window.location.pathname}` },
-      });
-      window.location.assign(result.authorization_url);
-    } catch (error) {
-      toast.error(errorMessage(error));
-      setBindingQq(false);
-    }
-  };
 
   const saveProfile = async (event: FormEvent) => {
     event.preventDefault();
@@ -261,45 +221,6 @@ export default function ProfilePage () {
         </CardBody>
       </Card>
 
-      <Card className='overflow-hidden rounded-[26px] border border-sky-200/70 bg-gradient-to-r from-sky-50/90 via-content1 to-cyan-50/80 dark:border-sky-500/20 dark:from-sky-500/10 dark:via-content1 dark:to-cyan-500/10'>
-        <CardBody className='flex flex-col items-start justify-between gap-5 p-6 md:flex-row md:items-center'>
-          <div className='flex items-start gap-4'>
-            <div className='grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-sky-500 text-xl text-white shadow-lg shadow-sky-500/20'><FaQq /></div>
-            <div>
-              <div className='flex flex-wrap items-center gap-2'>
-                <h2 className='font-semibold'>QQ 快捷登录</h2>
-                <Chip size='sm' color={user?.qq_binding?.bound ? 'success' : 'warning'} variant='flat'>
-                  {user?.qq_binding?.requires_rebind ? '需更新绑定' : user?.qq_binding?.bound ? '已绑定' : '未绑定'}
-                </Chip>
-              </div>
-              {user?.qq_binding?.requires_rebind ? (
-                <p className='mt-1 text-sm text-warning'>站点已升级为独立 AppID，请重新授权一次以继续使用 QQ 登录。</p>
-              ) : user?.qq_binding?.bound ? (
-                <p className='mt-1 text-sm text-default-500'>
-                  已绑定 {user.qq_binding.display_name || 'QQ 账号'}
-                  {user.qq_binding.linked_at ? ` · ${formatFullDateTime(user.qq_binding.linked_at)}` : ''}
-                </p>
-              ) : (
-                <p className='mt-1 text-sm text-default-500'>绑定后可直接使用 QQ 登录；即使尚未设置密码，也不会影响账号使用。</p>
-              )}
-            </div>
-          </div>
-          {(!user?.qq_binding?.bound || user?.qq_binding?.requires_rebind) && (
-            <Button
-              className='w-full bg-sky-500 text-white shadow-md shadow-sky-500/20 md:w-auto'
-              isDisabled={!site.qq_login_enabled}
-              isLoading={bindingQq}
-              startContent={!bindingQq ? <FaQq /> : undefined}
-              onPress={() => void bindQq()}
-            >
-              {site.qq_login_enabled
-                ? user?.qq_binding?.requires_rebind ? '更新 QQ 绑定' : '绑定 QQ 快捷登录'
-                : 'QQ 快捷登录未启用'}
-            </Button>
-          )}
-        </CardBody>
-      </Card>
-
       <Card className='tf-glass-card rounded-[26px]'>
         <CardHeader className='flex-col items-start px-6 pt-6'>
           <div className='flex items-center gap-2'><LuBellRing className='text-primary' /><h2 className='text-lg font-semibold'>即时推送通知</h2></div>
@@ -321,7 +242,9 @@ export default function ProfilePage () {
             <Input
               label='推送令牌'
               isDisabled={push.push_channel === 'none'}
-              placeholder={push.push_channel === 'wecom' ? '企业微信机器人 Webhook key' : push.push_channel === 'pushplus' ? 'PushPlus Token' : push.push_channel === 'serverchan' ? 'SendKey（SCT 或 sctp 开头）' : push.push_channel === 'bark' ? 'Bark Key 或 https://api.day.app/xxxx' : '请先选择推送渠道'}
+              type='password'
+              autoComplete='off'
+              placeholder={user?.push_token_configured ? '已配置，留空保持不变' : push.push_channel === 'wecom' ? '企业微信机器人 Webhook key' : push.push_channel === 'pushplus' ? 'PushPlus Token' : push.push_channel === 'serverchan' ? 'SendKey（SCT 或 sctp 开头）' : push.push_channel === 'bark' ? 'Bark Key 或 https://api.day.app/xxxx' : '请先选择推送渠道'}
               value={push.push_token}
               onValueChange={(value) => setPush((current) => ({ ...current, push_token: value }))}
             />

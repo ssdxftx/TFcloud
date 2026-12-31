@@ -40,10 +40,6 @@ func caiyunHarness(t *testing.T, handler http.Handler) *Caiyun {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	t.Cleanup(func() {
-		caiyunAuthorizationCache = sync.Map{}
-		caiyunRefreshLocks = sync.Map{}
-	})
 	ep := caiyun.Endpoints{
 		DeviceProfile: server.URL + "/deviceprofile",
 		SpecToken:     server.URL + "/specToken",
@@ -57,6 +53,7 @@ func caiyunHarness(t *testing.T, handler http.Handler) *Caiyun {
 	return &Caiyun{dial: func(map[string]any) (*caiyun.Client, error) {
 		client := caiyun.NewClient(
 			caiyun.WithEndpoints(ep),
+			caiyun.WithAllowPrivateEndpoints(),
 			caiyun.WithRetryPolicy(0, 0),
 			caiyun.WithDeviceIdentity(caiyun.DeviceIdentity{
 				DeviceID:  "BCFF2BBA6881DD8E4971803C63DDB5E4",
@@ -83,7 +80,7 @@ func caiyunCreds(t *testing.T, extra map[string]any) map[string]any {
 }
 
 func TestCaiyunMetadata(t *testing.T) {
-	plugin := NewCaiyun(sign.NewHTTP())
+	plugin := NewCaiyun(sign.NewHTTPWithPrivateEndpoints())
 	meta := plugin.Metadata()
 	if meta.Code != "caiyun" || meta.Name != "移动云盘" || meta.Status != "ready" {
 		t.Fatalf("插件元数据不对: %+v", meta)
@@ -276,7 +273,7 @@ func TestCaiyunValidateAccountRegistersDevice(t *testing.T) {
 
 	creds := caiyunCreds(t, nil)
 	delete(creds, "device_id")
-	profile, patch, err := plugin.ValidateAccountWithRefresh(creds)
+	profile, patch, err := plugin.ValidateAccountWithRefresh(context.Background(), creds)
 	if err != nil {
 		t.Fatalf("校验失败: %v", err)
 	}
@@ -316,7 +313,7 @@ func TestCaiyunValidateAccountKeepsExistingDevice(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":false,"total":1}}`))
 	}))
-	_, patch, err := plugin.ValidateAccountWithRefresh(caiyunCreds(t, nil))
+	_, patch, err := plugin.ValidateAccountWithRefresh(context.Background(), caiyunCreds(t, nil))
 	if err != nil {
 		t.Fatalf("校验失败: %v", err)
 	}
@@ -329,7 +326,7 @@ func TestCaiyunValidateAccountKeepsExistingDevice(t *testing.T) {
 }
 
 func TestCaiyunMissingAuthorization(t *testing.T) {
-	plugin := NewCaiyun(sign.NewHTTP())
+	plugin := NewCaiyun(sign.NewHTTPWithPrivateEndpoints())
 	_, err := plugin.Execute(context.Background(), &sign.Context{Action: "daily_sign", Credentials: map[string]any{}})
 	if err == nil {
 		t.Fatal("缺少 authorization 必须报错")
@@ -455,6 +452,71 @@ func TestCaiyunRefreshLoginChannelUnavailableIsNotCredentialExpired(t *testing.T
 	}
 	if got := atomic.LoadInt32(&specCalls); got != 3 {
 		t.Fatalf("应经历初始出票、刷新校验、二次登录三次出票，实际 %d 次", got)
+	}
+}
+
+// 同一手机号的两个独立账号依次刷新时，后一个不得复用前一个账号的
+// 缓存 authorization；每个账号只能回写自己刷新得到的令牌。
+func TestCaiyunRefreshDoesNotLeakAcrossAccounts(t *testing.T) {
+	tokenOf := func(auth string) string {
+		parsed, err := caiyun.ParseAuthorization(auth)
+		if err != nil {
+			return ""
+		}
+		return parsed.Token
+	}
+	plugin := caiyunHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := tokenOf(r.Header.Get("Authorization"))
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/specToken"):
+			if strings.HasPrefix(auth, "fresh-") {
+				_, _ = w.Write([]byte(`{"success":true,"code":"0000","data":{"token":"sso-new"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":false,"code":"05050006"}`))
+		case strings.HasSuffix(r.URL.Path, "/refresh"):
+			if !strings.HasPrefix(auth, "tk") {
+				t.Errorf("刷新请求应携带旧 authorization，得到 %q", auth)
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"success": true,
+				"data":    map[string]any{"token": "fresh-" + auth},
+			})
+			encrypted, err := caiyunAppRefreshEncrypt(payload)
+			if err != nil {
+				t.Errorf("构造刷新响应失败: %v", err)
+			}
+			_, _ = w.Write([]byte(`"` + encrypted + `"`))
+		case strings.HasSuffix(r.URL.Path, "/tyrzLogin"):
+			_, _ = w.Write([]byte(`{"code":0,"result":{"token":"` + caiyunTestJWT(time.Now().Add(time.Hour)) + `"}}`))
+		case strings.HasSuffix(r.URL.Path, "/timestamp"):
+			_, _ = w.Write([]byte(`{"code":0,"result":1700000000000}`))
+		case strings.HasSuffix(r.URL.Path, "/signin/page/infoV3"):
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"result":{"todaySignIn":true,"total":7}}`))
+		default:
+			t.Errorf("未预期请求: %s", r.URL.Path)
+		}
+	}))
+
+	makeCreds := func(oldToken string) map[string]any {
+		creds := caiyunCreds(t, nil)
+		creds["authorization"] = caiyunTestAuthorization("13800138000", oldToken)
+		delete(creds, "jwt_token")
+		return creds
+	}
+	for _, oldToken := range []string{"tkA", "tkB"} {
+		result, err := plugin.Execute(context.Background(), &sign.Context{
+			Action:      "daily_sign",
+			Credentials: makeCreds(oldToken),
+			Settings:    caiyunSignOnlyNoWarmUp(),
+		})
+		if err != nil {
+			t.Fatalf("%s 执行失败: %v", oldToken, err)
+		}
+		got, _ := result.Credentials["authorization"].(string)
+		if token := tokenOf(got); token != "fresh-"+oldToken {
+			t.Fatalf("%s 回写了其他账号的 authorization: got %q want %q", oldToken, token, "fresh-"+oldToken)
+		}
 	}
 }
 

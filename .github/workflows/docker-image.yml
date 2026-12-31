@@ -1,8 +1,9 @@
-name: 构建镜像
+name: 构建镜像与 Go 包
 
 # 触发策略：
 #   - 推到 main/master：跑测试 + 构建并推送 latest
 #   - 打 v* 标签：跑测试 + 构建并推送语义化版本标签
+#                 并产出 Linux amd64/arm64 Go 包，附加到 GitHub Release
 #   - PR：只跑测试与构建验证，不登录、不推送
 #   - 手动：可指定是否推送
 on:
@@ -40,9 +41,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
@@ -53,11 +54,11 @@ jobs:
       - name: 单元测试
         run: go test ./... -count=1
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@9fd676a19091d4595eefd76e4bd31c97133911f1 # v4.2.0
         with:
           package_json_file: ui/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm
@@ -67,9 +68,9 @@ jobs:
         working-directory: ui
         run: pnpm install --frozen-lockfile
 
-      - name: 检查前端类型
+      - name: 构建前端
         working-directory: ui
-        run: pnpm typecheck
+        run: pnpm build
 
   # ---------------------------------------------------------------- 构建并推送
   build:
@@ -85,7 +86,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       pushed: ${{ steps.flags.outputs.push }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: 解析推送目标
         id: flags
@@ -118,15 +119,15 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "推送=${push}，目标："; echo "${images}"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 
       - name: 登录 GHCR
         if: steps.flags.outputs.push == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -134,14 +135,14 @@ jobs:
 
       - name: 登录 Docker Hub
         if: steps.flags.outputs.push == 'true' && steps.flags.outputs.has_dockerhub == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.4.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: 生成标签与元数据
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.8.0
         with:
           images: ${{ steps.flags.outputs.images }}
           tags: |
@@ -156,7 +157,7 @@ jobs:
             org.opencontainers.image.licenses=AGPL-3.0-or-later
 
       - name: 构建并推送
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -167,7 +168,8 @@ jobs:
             GOPROXY=${{ env.GOPROXY }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          provenance: false
+          provenance: true
+          sbom: true
 
       - name: 汇总
         run: |
@@ -179,6 +181,109 @@ jobs:
             echo '```'
             echo ""
             echo "推送：${{ steps.flags.outputs.push }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------- Go 包
+  # 产出可直接裸机/systemd 运行的静态二进制压缩包，内含 VERSION 与许可证文件。
+  go-package:
+    name: 构建 Go 包
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: pnpm/action-setup@9fd676a19091d4595eefd76e4bd31c97133911f1 # v4.2.0
+        with:
+          package_json_file: ui/package.json
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建前端
+        working-directory: ui
+        run: pnpm build
+
+      - name: 交叉编译并打包
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64; do
+            goos="${target%%/*}"
+            goarch="${target#*/}"
+            name="tfcloud-${goos}-${goarch}"
+            stage="dist/${name}"
+            mkdir -p "${stage}"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -tags embedui -trimpath -ldflags="-s -w" \
+              -o "${stage}/tfcloud" ./cmd/tfcloud
+            cp VERSION README.md LICENSE NOTICE "${stage}/"
+            tar -C "${stage}" -czf "dist/${name}.tar.gz" .
+          done
+          (cd dist && sha256sum tfcloud-*.tar.gz > SHA256SUMS)
+          ls -lh dist
+
+      - name: 上传 Go 包
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tfcloud-go-packages
+          path: |
+            dist/tfcloud-linux-amd64.tar.gz
+            dist/tfcloud-linux-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Release
+  release:
+    name: 发布 Go 包到 GitHub Release
+    needs: go-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 下载 Go 包
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tfcloud-go-packages
+          path: dist
+
+      - name: 发布到当前标签
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/tfcloud-*.tar.gz dist/SHA256SUMS -R "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/tfcloud-*.tar.gz dist/SHA256SUMS \
+              -R "$REPO" --title "$TAG" --generate-notes
+          fi
+          {
+            echo "### Go 包发布完成"
+            echo ""
+            echo '```'
+            echo "tfcloud-linux-amd64.tar.gz"
+            echo "tfcloud-linux-arm64.tar.gz"
+            echo "SHA256SUMS"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------- 冒烟
@@ -194,7 +299,7 @@ jobs:
       packages: read
     steps:
       - name: 登录 GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

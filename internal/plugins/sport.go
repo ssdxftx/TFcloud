@@ -47,14 +47,14 @@ func (p *Sport) CredentialRules() []sign.CredentialRule {
 
 func (p *Sport) SupportedActions() []string { return []string{"update_steps"} }
 
-func (p *Sport) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
-	profile, _, err := p.ValidateAccountWithRefresh(creds)
+func (p *Sport) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
+	profile, _, err := p.ValidateAccountWithRefresh(ctx, creds)
 	return profile, err
 }
 
-func (p *Sport) ValidateAccountWithRefresh(creds map[string]any) (*sign.Profile, map[string]any, error) {
+func (p *Sport) ValidateAccountWithRefresh(ctx context.Context, creds map[string]any) (*sign.Profile, map[string]any, error) {
 	c := &sportClient{http: p.http, creds: cloneMap(creds)}
-	session, err := c.authenticate(context.Background())
+	session, err := c.authenticate(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -271,13 +271,7 @@ func (c *sportClient) loginAccessToken(ctx context.Context, username, password s
 			return decoded, nil
 		}
 	}
-	msg := "账号或密码不正确"
-	if m := regexp.MustCompile(`(?:[?&#])error=([^&]+)`).FindStringSubmatch(location); len(m) == 2 {
-		if decoded, err := url.PathUnescape(m[1]); err == nil && decoded != "" {
-			msg = decoded
-		}
-	}
-	return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "Zepp Life 登录失败："+msg, 422)
+	return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "Zepp Life 登录失败，请检查账号或密码", 422)
 }
 
 func (c *sportClient) grantLoginTokens(ctx context.Context, accessToken, deviceID string, isPhone bool) (map[string]any, error) {

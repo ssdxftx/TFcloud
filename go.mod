@@ -1,15 +1,15 @@
 module tfcloud
 
-go 1.21
+go 1.25.0
 
 require (
 	github.com/go-chi/chi/v5 v5.0.12
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/joho/godotenv v1.5.1
-	github.com/wneessen/go-mail v0.5.2
+	github.com/wneessen/go-mail v0.7.1
 	golang.org/x/crypto v0.28.0
 	golang.org/x/image v0.20.0
-	golang.org/x/text v0.19.0
+	golang.org/x/text v0.41.0
 	modernc.org/sqlite v1.29.10
 )
 

@@ -183,7 +183,7 @@ export default function AdminMailPage() {
   const showRecords = async (task: MailTask) => {
     try {
       const result = await apiRequest<{ items: MailRecord[] }>({
-        url: `/admin/mail/tasks/${task.task_no}/records`,
+        url: `/admin/mail/tasks/${encodeURIComponent(task.task_no)}/records`,
       });
       setRecords({ task, rows: result.items });
     } catch (error) {
@@ -194,7 +194,7 @@ export default function AdminMailPage() {
     try {
       const result = await apiRequest<MailTask>({
         method: "POST",
-        url: `/admin/mail/tasks/${task.task_no}/retry`,
+        url: `/admin/mail/tasks/${encodeURIComponent(task.task_no)}/retry`,
       });
       toast.success(`失败邮件已重新进入队列，任务状态：${result.status}`);
       await load();

@@ -18,6 +18,7 @@ func testClient(t *testing.T, ep Endpoints, extra ...Option) *Client {
 	t.Helper()
 	options := []Option{
 		WithEndpoints(ep),
+		WithAllowPrivateEndpoints(),
 		WithRetryPolicy(2, time.Millisecond),
 		WithDeviceIdentity(DeviceIdentity{
 			DeviceID:  "BCFF2BBA6881DD8E4971803C63DDB5E4",

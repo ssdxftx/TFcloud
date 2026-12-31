@@ -3,6 +3,7 @@ package service
 import (
 	"crypto/subtle"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -37,26 +38,24 @@ func NewInstall(store *database.Store, cfg *config.Config, settings *SettingsSer
 
 func (s *InstallService) Status() map[string]any {
 	installed := s.cfg.IsInstalled()
-	_, envErr := os.Stat(filepath.Join(s.cfg.DataDir, ".env"))
-	_, markerErr := os.Stat(s.cfg.InstalledMarker())
 	out := map[string]any{
-		"installed":    installed,
-		"lock_exists":  markerErr == nil,
-		"env_exists":   envErr == nil,
-		"can_install":  !installed,
-		"restart_hint": "安装完成后无需重启，配置即时生效",
-		"storage":      "sqlite",
+		"installed":              installed,
+		"can_install":            !installed,
+		"install_token_required": !installed,
 	}
-	out["install_token_required"] = !installed
 	if !installed {
 		var admins int
 		if err := s.store.Read.Get(&admins, `SELECT COUNT(1) FROM TF_users WHERE role = 'admin'`); err == nil && admins > 0 {
 			out["can_install"] = false
-			out["inconsistent"] = true
 			out["install_token_required"] = false
 		}
 	}
 	return out
+}
+
+// VerifyToken 供安装诊断接口在读取环境信息/执行写探针前校验安装令牌。
+func (s *InstallService) VerifyToken(got string) error {
+	return s.checkToken(got)
 }
 
 func (s *InstallService) Checks() map[string]any {
@@ -123,6 +122,11 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 	// 单实例内串行安装，避免两个请求同时通过未安装检查后各自创建管理员。
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	releaseLock, err := s.acquireInstallLock()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLock()
 	if s.cfg.IsInstalled() {
 		return nil, respond.NewError("ALREADY_INSTALLED", "站点已完成安装", 409)
 	}
@@ -149,6 +153,8 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 	}
 
 	envPath := filepath.Join(s.cfg.DataDir, ".env")
+	originalEnv, envReadErr := os.ReadFile(envPath)
+	envExisted := envReadErr == nil
 	existingEnv, _ := godotenv.Read(envPath)
 	appKey := s.cfg.SecretKey()
 	if appKey == "" {
@@ -186,14 +192,32 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 		"TASK_LOCK_TIMEOUT_SECONDS":    "7200",
 		"UPDATE_VERSION_URL":           s.cfg.UpdateVersionURL,
 		"UPDATE_PAGE_URL":              s.cfg.UpdatePageURL,
+		"TRUSTED_PROXY_CIDRS":          strings.Join(s.cfg.TrustedProxyCIDRs, ","),
 	}
 	for key, value := range existingEnv {
 		if _, ok := envLines[key]; !ok {
 			envLines[key] = value
 		}
 	}
+	installSucceeded := false
+	defer func() {
+		if installSucceeded {
+			return
+		}
+		// 安装未完成时恢复原 .env，避免只写入新密钥却留下旧内存配置。
+		var restoreErr error
+		if envExisted {
+			restoreErr = writeFileAtomic(envPath, originalEnv)
+		} else if err := os.Remove(envPath); err != nil && !os.IsNotExist(err) {
+			restoreErr = err
+		}
+		if restoreErr != nil {
+			slog.Error("restore install env failed", slog.String("error", restoreErr.Error()))
+		}
+	}()
 	if err := writeEnv(envPath, envLines); err != nil {
-		return nil, respond.Internal("写入配置文件失败：" + err.Error())
+		slog.Error("write install env failed", slog.String("error", err.Error()))
+		return nil, respond.Internal("写入配置文件失败")
 	}
 
 	hash, err := secure.HashPassword(in.Admin.Password)
@@ -227,6 +251,7 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 	if affected, _ := res.RowsAffected(); affected != 1 {
 		return nil, respond.NewError("INSTALL_INCONSISTENT", "数据库里已有管理员，无法重复安装", 409)
 	}
+	adminID, _ := res.LastInsertId()
 	siteSettings := map[string]any{
 		"base_url":             siteURL,
 		"registration_enabled": false,
@@ -242,13 +267,25 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, respond.Internal("初始化数据库失败")
 	}
-	s.cfg.ApplyInstall(appKey, fingerprintKey, sessionSecure, []string{origin})
-
 	marker := fmt.Sprintf(`{"installed_at":%q,"site_url":%q,"admin":%q,"version":1}`,
 		time.Now().Format(time.RFC3339), siteURL, username)
-	if err := os.WriteFile(s.cfg.InstalledMarker(), []byte(marker), 0o600); err != nil {
+	if err := writeFileAtomic(s.cfg.InstalledMarker(), []byte(marker)); err != nil {
+		// 数据库事务已经提交但安装标记写入失败：补偿删除本次创建的管理员和站点配置，
+		// 让安装可以安全重试，避免留下“已有管理员但没有安装标记”的半安装状态。
+		rollback, rbErr := s.store.Write.Beginx()
+		if rbErr == nil {
+			_, _ = rollback.Exec(`DELETE FROM TF_users WHERE id=? AND role='admin'`, adminID)
+			_, _ = rollback.Exec(`DELETE FROM TF_settings WHERE setting_key IN ('site.base_url','site.registration_enabled')`)
+			rbErr = rollback.Commit()
+		}
+		if rbErr != nil {
+			slog.Error("rollback partial installation failed", slog.String("error", rbErr.Error()))
+		}
 		return nil, respond.Internal("写入安装标记失败，请检查数据目录权限")
 	}
+	// 只有标记写入成功后才切换内存中的安装状态；此前任何失败都由 defer 恢复 .env。
+	s.cfg.ApplyInstall(appKey, fingerprintKey, sessionSecure, []string{origin})
+	installSucceeded = true
 	_ = os.Remove(s.tokenPath())
 
 	return map[string]any{
@@ -266,6 +303,28 @@ func (s *InstallService) Run(in InstallInput) (map[string]any, error) {
 		"restart_required": false,
 		"message":          "安装完成，站点已就绪",
 	}, nil
+}
+
+func (s *InstallService) acquireInstallLock() (func(), error) {
+	path := filepath.Join(s.cfg.DataDir, ".install.lock")
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "pid=%d started=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339))
+			_ = f.Close()
+			return func() { _ = os.Remove(path) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, respond.Internal("创建安装锁失败")
+		}
+		info, statErr := os.Stat(path)
+		if statErr == nil && time.Since(info.ModTime()) > 10*time.Minute {
+			_ = os.Remove(path)
+			continue
+		}
+		break
+	}
+	return nil, respond.NewError("INSTALL_IN_PROGRESS", "另一个安装进程正在进行，请稍后重试", 409)
 }
 
 func (s *InstallService) tokenPath() string {
@@ -368,11 +427,36 @@ func writeEnv(path string, values map[string]string) error {
 		b.WriteString(values[k])
 		b.WriteString("\n")
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+	return writeFileAtomic(path, []byte(b.String()))
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 func freeDiskMB(dir string) uint64 {

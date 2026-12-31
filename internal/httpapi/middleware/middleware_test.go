@@ -32,7 +32,7 @@ func TestOriginAllowed(t *testing.T) {
 }
 
 func TestCSRFRequiresMatchingHeader(t *testing.T) {
-	handler := CSRF(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := (&Middleware{}).CSRF(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
@@ -66,6 +66,41 @@ func TestCSRFRequiresMatchingHeader(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("显式 Bearer 调用应豁免 CSRF，实际 %d", rec.Code)
+	}
+}
+
+func TestCSRFRejectsNullOriginOnExemptEndpoint(t *testing.T) {
+	handler := (&Middleware{}).CSRF(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	req.Header.Set("Origin", "null")
+	req.Header.Set("Referer", "http://example.com/login")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("Origin: null 应被拒绝，实际 %d", rec.Code)
+	}
+}
+
+func TestCSRFExemptEndpointChecksOriginScheme(t *testing.T) {
+	handler := (&Middleware{}).CSRF(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	req.Header.Set("Origin", "https://example.com")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("请求为 http 时 https Origin 应被拒绝，实际 %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("代理声明 https 后同源 Origin 应通过，实际 %d", rec.Code)
 	}
 }
 

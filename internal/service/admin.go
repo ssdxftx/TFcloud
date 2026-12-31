@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"os"
@@ -250,6 +251,10 @@ func (s *AdminService) DeleteUser(id, adminID int64, requestID ...string) error 
 	if id == adminID {
 		return respond.NewError("VALIDATION_FAILED", "不能删除当前登录的管理员", 422)
 	}
+	var runningTaskIDs []int64
+	if s.tasks != nil {
+		_ = s.store.Read.Select(&runningTaskIDs, `SELECT id FROM TF_sign_tasks WHERE user_id=? AND status='running'`, id)
+	}
 	tx, err := s.store.Write.Beginx()
 	if err != nil {
 		return respond.Internal("删除用户失败")
@@ -277,6 +282,11 @@ func (s *AdminService) DeleteUser(id, adminID int64, requestID ...string) error 
 	}
 	if err := tx.Commit(); err != nil {
 		return respond.Internal("删除用户失败")
+	}
+	if s.tasks != nil {
+		for _, taskID := range runningTaskIDs {
+			s.tasks.cancelRun(taskID)
+		}
 	}
 	s.audit.Record(adminID, "admin.user.delete", "user", strconvID(id), nil, firstString(requestID))
 	return nil
@@ -472,12 +482,12 @@ func (s *AdminService) Accounts(filters map[string]any) (map[string]any, error) 
 	return pageResult(items, total, page, perPage, offset), nil
 }
 
-func (s *AdminService) UpdateAccount(id int64, input map[string]any, adminID int64, requestID ...string) (map[string]any, error) {
+func (s *AdminService) UpdateAccount(ctx context.Context, id int64, input map[string]any, adminID int64, requestID ...string) (map[string]any, error) {
 	var acc model.PluginAccount
 	if err := s.store.Read.Get(&acc, `SELECT * FROM TF_plugin_accounts WHERE id = ? AND deleted_at IS NULL`, id); err != nil {
 		return nil, respond.NotFound("平台账号不存在")
 	}
-	out, err := s.accounts.Update(acc.UserID, id, input)
+	out, err := s.accounts.Update(ctx, acc.UserID, id, input)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +559,8 @@ func (s *AdminService) Version() map[string]any {
 	current := readLocalVersion()
 	latest := current
 	reachable := false
-	client := &http.Client{Timeout: 6 * time.Second}
+	client := sign.NewHTTP().Client
+	client.Timeout = 6 * time.Second
 	req, err := http.NewRequest(http.MethodGet, s.cfg.UpdateVersionURL, nil)
 	if err == nil {
 		req.Header.Set("User-Agent", "tfcloud-go")
@@ -594,17 +605,17 @@ func (s *AdminService) Version() map[string]any {
 			},
 		},
 		"author": map[string]any{
-			"name":     "龙辉",
-			"qq":       "1790716272",
-			"qq_group": "701550577",
-			"blog_url": "https://blog.eirds.cn/",
+			"name":     "TFcloud",
+			"qq":       "",
+			"qq_group": "",
+			"blog_url": "",
 		},
 		"copyright": map[string]any{
-			"owner":       "龙辉",
+			"owner":       "TFcloud",
 			"start_year":  2016,
-			"website":     "www.yunsign.net",
-			"website_url": "https://www.yunsign.net",
-			"notice":      "天方云签 · 龙辉 版权所有",
+			"website":     "",
+			"website_url": "",
+			"notice":      "TFcloud 版权所有",
 		},
 		"version": map[string]any{
 			"current":          current,
@@ -615,7 +626,7 @@ func (s *AdminService) Version() map[string]any {
 			"error":            checkError,
 			"update_page_url":  s.cfg.UpdatePageURL,
 		},
-		"repository_url": "https://github.com/longfie/TFcloud",
+		"repository_url": "https://github.com/ssdxftx/TFcloud",
 	}
 }
 

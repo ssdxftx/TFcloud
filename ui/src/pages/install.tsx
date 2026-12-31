@@ -76,7 +76,7 @@ const stepCopy: Record<Exclude<StepKey, 'done'>, { heading: string; urgency: str
   },
   site: {
     heading: '最后一步：请老哥输入管理员账号密码',
-    urgency: '欢迎使用天方云签，简单、便捷、轻量的帮你完成云任务。使用过程中如果遇到问题请提交issue或者联系龙辉 qq：1790716272',
+    urgency: '欢迎使用天方云签，简单、便捷、轻量的帮你完成云任务。遇到问题请提交 issue 或联系站点管理员。',
   },
 };
 
@@ -117,9 +117,16 @@ export default function InstallPage () {
   };
 
   const loadChecks = async () => {
+    if (!installToken.trim()) {
+      toast.error('请先填写安装令牌，再开始环境检测');
+      return null;
+    }
     setChecking(true);
     try {
-      const result = await apiRequest<InstallChecksResult>({ url: '/install/checks' });
+      const result = await apiRequest<InstallChecksResult>({
+        url: '/install/checks',
+        headers: { 'X-Install-Token': installToken.trim() },
+      });
       setChecks(result);
       return result;
     } finally {
@@ -130,10 +137,7 @@ export default function InstallPage () {
   useEffect(() => {
     void (async () => {
       try {
-        const current = await loadStatus();
-        if (!current.installed) {
-          await loadChecks();
-        }
+        await loadStatus();
       } catch (error) {
         toast.error(errorMessage(error));
       } finally {
@@ -147,11 +151,16 @@ export default function InstallPage () {
   }
 
   const testDatabase = async () => {
+    if (!installToken.trim()) {
+      toast.error('请先填写安装令牌，再检测存储');
+      return;
+    }
     setTestingDb(true);
     try {
       const result = await apiRequest<{ ok: boolean; server_version?: string; message: string }>({
         method: 'POST',
         url: '/install/test-database',
+        headers: { 'X-Install-Token': installToken.trim() },
         data: {},
       });
       toast.success(result.server_version ? `${result.message}（${result.server_version}）` : result.message);
@@ -358,6 +367,16 @@ export default function InstallPage () {
                       exit={{ opacity: 0, x: -16 }}
                       className='flex flex-col gap-4'
                     >
+                      <Input
+                        classNames={inputClassNames}
+                        label='安装令牌'
+                        type='password'
+                        autoComplete='off'
+                        description='首次安装必填；见 data/install.token 文件'
+                        startContent={<LuKeyRound className='text-default-400' />}
+                        value={installToken}
+                        onValueChange={setInstallToken}
+                      />
                       <div className={`rounded-[24px] border p-4 ${
                         checks?.passed
                           ? 'border-success-200/80 bg-success-50/70 dark:border-success-500/20 dark:bg-success-500/10'
@@ -486,14 +505,6 @@ export default function InstallPage () {
                       <Checkbox isSelected={sessionSecure} onValueChange={setSessionSecure}>
                         启用安全 Cookie（HTTPS 环境请保持开启）
                       </Checkbox>
-                      <Input
-                        classNames={inputClassNames}
-                        label='安装令牌'
-                        description='首次安装必填；见容器启动日志或 data/install.token'
-                        startContent={<LuKeyRound className='text-default-400' />}
-                        value={installToken}
-                        onValueChange={setInstallToken}
-                      />
                       <div className='grid gap-3 md:grid-cols-2'>
                         <Input
                           classNames={inputClassNames}
@@ -564,14 +575,15 @@ export default function InstallPage () {
                       <div>
                         <h2 className='text-2xl font-semibold'>云签已点亮</h2>
                         <p className='mt-2 text-sm text-default-500'>
-                          {installResult?.message || '配置已写入。还差最后一下：重启后端，正式开张。'}
+                          {installResult?.message || '配置已写入，服务已按新配置热加载。'}
                         </p>
                       </div>
                       <div className='rounded-2xl border border-success-200/80 bg-success-50/80 px-4 py-4 text-left text-sm dark:border-success-500/20 dark:bg-success-500/10'>
                         <p className='font-medium'>管理员：{installResult?.admin_username || adminUsername}</p>
                         <p className='mt-2 text-default-600 dark:text-default-300'>
-                          请立即执行 <code className='rounded bg-default-100 px-1.5 py-0.5 text-xs dark:bg-default/50'>php start.php restart</code>
-                          ，或在面板 / Docker 中重启后端。不重启的话，密钥与 Worker 可能仍未生效。
+                          {installResult?.restart_required
+                            ? <>请按部署方式重启后端服务后确认 Worker 已启动。</>
+                            : <>配置已热加载，无需执行 PHP 重启命令；如使用 Docker/外部进程，请确认 Worker 已启动。</>}
                         </p>
                       </div>
                       <Button

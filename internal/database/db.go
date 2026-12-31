@@ -207,26 +207,67 @@ func (s *Store) Backup(ctx context.Context, target string) error {
 }
 
 func splitStatements(body string) []string {
-	raw := strings.Split(body, ";")
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		// 去掉纯注释块
-		trimmed := strings.TrimSpace(s)
-		if trimmed == "" {
-			continue
-		}
-		var b strings.Builder
-		for _, line := range strings.Split(trimmed, "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "--") {
-				continue
-			}
-			b.WriteString(line)
-			b.WriteString("\n")
-		}
+	var out []string
+	var b strings.Builder
+	var quote byte
+	lineComment := false
+	blockComment := false
+	flush := func() {
 		if v := strings.TrimSpace(b.String()); v != "" {
 			out = append(out, v)
 		}
+		b.Reset()
 	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if lineComment {
+			if c == '\n' {
+				lineComment = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if blockComment {
+			if c == '*' && i+1 < len(body) && body[i+1] == '/' {
+				blockComment = false
+				i++
+			}
+			continue
+		}
+		if quote != 0 {
+			b.WriteByte(c)
+			if c == quote {
+				if i+1 < len(body) && body[i+1] == quote {
+					b.WriteByte(body[i+1])
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(body) && body[i+1] == '-' {
+			lineComment = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(body) && body[i+1] == '*' {
+			blockComment = true
+			i++
+			continue
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			quote = c
+			b.WriteByte(c)
+			continue
+		}
+		if c == ';' {
+			flush()
+			continue
+		}
+		b.WriteByte(c)
+	}
+	flush()
 	return out
 }
 

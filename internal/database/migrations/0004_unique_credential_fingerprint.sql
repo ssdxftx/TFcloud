@@ -1,0 +1,3 @@
+-- 凭据指纹的唯一索引由 AccountService.RecomputeCredentialFingerprints 在完成重算
+-- 后于同一事务内重建。旧算法下的历史指纹可能重复，不能在重算前强制建立唯一索引，
+-- 否则旧库会在启动迁移阶段直接失败。

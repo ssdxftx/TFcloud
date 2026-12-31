@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -113,7 +116,7 @@ func (s *AccountService) findOwned(userID, accountID int64) (*model.PluginAccoun
 
 // ---------- 创建 / 更新 / 删除 ----------
 
-func (s *AccountService) Create(userID int64, input map[string]any) (map[string]any, error) {
+func (s *AccountService) Create(ctx context.Context, userID int64, input map[string]any) (map[string]any, error) {
 	var exists int
 	if err := s.store.Read.Get(&exists, `SELECT COUNT(1) FROM TF_users WHERE id = ?`, userID); err != nil || exists == 0 {
 		return nil, respond.NotFound("用户不存在")
@@ -146,12 +149,12 @@ func (s *AccountService) Create(userID int64, input map[string]any) (map[string]
 	var profile *sign.Profile
 	if refreshing, ok := plugin.(sign.RefreshingValidator); ok {
 		var refreshed map[string]any
-		profile, refreshed, err = refreshing.ValidateAccountWithRefresh(credentials)
+		profile, refreshed, err = refreshing.ValidateAccountWithRefresh(ctx, credentials)
 		if err == nil && refreshed != nil {
 			credentials = mergeMaps(credentials, refreshed)
 		}
 	} else {
-		profile, err = plugin.ValidateAccount(credentials)
+		profile, err = plugin.ValidateAccount(ctx, credentials)
 	}
 	if err != nil {
 		return nil, toAPIError(err)
@@ -176,22 +179,19 @@ func (s *AccountService) Create(userID int64, input map[string]any) (map[string]
 	if err != nil {
 		return nil, respond.NewError("CREDENTIAL_KEY_MISSING", "凭据指纹密钥尚未配置", 500)
 	}
-	var duplicate int
-	if err := s.store.Read.Get(&duplicate, `SELECT COUNT(1) FROM TF_plugin_credentials c
-		JOIN TF_plugin_accounts a ON a.id = c.account_id
-		WHERE a.plugin_code = ? AND c.fingerprint = ? AND a.deleted_at IS NULL`, pluginCode, fingerprint); err != nil {
-		return nil, respond.Internal("检查凭据失败")
-	}
-	if duplicate > 0 {
-		return nil, respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
-	}
-
 	now := database.Now()
 	tx, err := s.store.Write.Beginx()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	duplicate, err := credentialFingerprintTaken(tx, fingerprint, 0)
+	if err != nil {
+		return nil, respond.Internal("检查凭据失败")
+	}
+	if duplicate {
+		return nil, respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
+	}
 
 	displayName := strings.TrimSpace(str(input["display_name"]))
 	if displayName == "" {
@@ -230,7 +230,7 @@ func (s *AccountService) Create(userID int64, input map[string]any) (map[string]
 	return s.Get(userID, accountID)
 }
 
-func (s *AccountService) Update(userID, accountID int64, input map[string]any) (map[string]any, error) {
+func (s *AccountService) Update(ctx context.Context, userID, accountID int64, input map[string]any) (map[string]any, error) {
 	acc, err := s.findOwned(userID, accountID)
 	if err != nil {
 		return nil, err
@@ -247,7 +247,7 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 	var status *string
 	if raw, ok := input["status"]; ok {
 		value := strings.TrimSpace(str(raw))
-		if !contains([]string{"active", "disabled", "pending_verification", "credential_expired"}, value) {
+		if value != "active" && value != "disabled" {
 			return nil, respond.NewError("VALIDATION_FAILED", "账号状态无效", 422)
 		}
 		status = &value
@@ -287,17 +287,25 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 		}
 		if refreshing, ok := plugin.(sign.RefreshingValidator); ok {
 			var refreshed map[string]any
-			profile, refreshed, err = refreshing.ValidateAccountWithRefresh(value)
+			profile, refreshed, err = refreshing.ValidateAccountWithRefresh(ctx, value)
 			if err == nil && refreshed != nil {
 				value = mergeMaps(value, refreshed)
 			}
 		} else {
-			profile, err = plugin.ValidateAccount(value)
+			profile, err = plugin.ValidateAccount(ctx, value)
 		}
 		if err != nil {
 			return nil, toAPIError(err)
 		}
+		if profile == nil {
+			profile = &sign.Profile{}
+		}
 		credentials = value
+	}
+	if status != nil && *status == "active" && credentials == nil &&
+		(acc.Status == "credential_expired" || acc.Status == "pending_verification" ||
+			(acc.LastErrorCode != nil && (*acc.LastErrorCode == "PLUGIN_CREDENTIAL_EXPIRED" || *acc.LastErrorCode == "PLUGIN_CREDENTIAL_INVALID"))) {
+		return nil, respond.NewError("PLUGIN_CREDENTIAL_REQUIRED", "凭据已失效，请重新授权后再启用账号", 422)
 	}
 
 	tx, err := s.store.Write.Beginx()
@@ -305,6 +313,19 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if credentials != nil {
+		fingerprint, err := s.credentialFingerprint(acc.PluginCode, credentials)
+		if err != nil {
+			return nil, respond.NewError("CREDENTIAL_KEY_MISSING", "凭据指纹密钥尚未配置", 500)
+		}
+		duplicate, err := credentialFingerprintTaken(tx, fingerprint, accountID)
+		if err != nil {
+			return nil, respond.Internal("检查凭据失败")
+		}
+		if duplicate {
+			return nil, respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
+		}
+	}
 
 	if displayName != nil {
 		if _, err := tx.Exec(`UPDATE TF_plugin_accounts SET display_name=?, updated_at=? WHERE id=?`, *displayName, now, accountID); err != nil {
@@ -313,7 +334,7 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 	}
 	if status != nil {
 		var nextRunAt any
-		if *status == "active" || *status == "pending_verification" {
+		if *status == "active" {
 			settings := normalizeLegacySettings(unmarshalMap(acc.SettingsJSON), acc.NextRunAt)
 			nextRunAt = nullableString(nextSchedule(settings, seed))
 		}
@@ -341,7 +362,7 @@ func (s *AccountService) Update(userID, accountID int64, input map[string]any) (
 		normalized := normalizeLegacySettings(effectiveSettings, acc.NextRunAt)
 		nextRunCandidate := nullableString(nextSchedule(normalized, seed))
 		if _, err := tx.Exec(`UPDATE TF_plugin_accounts SET
-			status=CASE WHEN ? THEN status WHEN status='credential_expired' THEN 'active' ELSE status END,
+			status=CASE WHEN ? THEN status WHEN status IN ('credential_expired','pending_verification') THEN 'active' ELSE status END,
 			last_verified_at=?, last_error_code=NULL,
 			last_error_message=NULL, display_name=CASE WHEN display_name='' THEN ? ELSE display_name END,
 			external_user_id=?, profile_json=?,
@@ -376,6 +397,12 @@ func (s *AccountService) Delete(userID, accountID int64) error {
 		WHERE account_id=? AND status IN ('pending','retrying','running')`, now, now, accountID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE TF_sign_runs SET status='cancelled', failed_count=MAX(failed_count,1),
+		error_code='TASK_CANCELLED', error_message='任务已取消',
+		finished_at=COALESCE(finished_at, ?)
+		WHERE status='running' AND task_id IN (SELECT id FROM TF_sign_tasks WHERE account_id=?)`, now, accountID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE TF_plugin_accounts SET deleted_at=?, status='disabled', next_run_at=NULL, updated_at=?
 		WHERE id=?`, now, now, accountID); err != nil {
 		return err
@@ -406,54 +433,104 @@ func credentialType(types []string) string {
 func (s *AccountService) credentialFingerprint(pluginCode string, credentials map[string]any) (string, error) {
 	secret := s.cfg.FingerprintSecret()
 	if pluginCode != "sport" && pluginCode != "cloud189" && pluginCode != "picacomic" {
-		return secure.Fingerprint(secret, credentials)
+		return secure.Fingerprint(secret, map[string]any{"plugin_code": pluginCode, "credentials": credentials})
 	}
 	username := strings.ToLower(strings.TrimSpace(str(credentials["username"])))
 	if pluginCode == "sport" && !strings.Contains(username, "@") && !strings.HasPrefix(username, "+86") {
 		username = "+86" + username
 	}
-	return secure.Fingerprint(secret, map[string]any{"username": username})
+	return secure.Fingerprint(secret, map[string]any{"plugin_code": pluginCode, "username": username})
+}
+
+func credentialFingerprintTaken(tx *sqlx.Tx, fingerprint string, excludeAccountID int64) (bool, error) {
+	var duplicate int
+	// 与数据库唯一索引保持同一作用域：指纹全局唯一，不再仅限同一插件。
+	err := tx.Get(&duplicate, `SELECT COUNT(1) FROM TF_plugin_credentials
+		WHERE fingerprint = ? AND account_id <> ?`,
+		fingerprint, excludeAccountID)
+	return duplicate > 0, err
 }
 
 // RecomputeCredentialFingerprints 依据当前指纹算法重算全部凭据的指纹。
 // 用于指纹算法升级（如新增 sport/cloud189/picacomic 的“仅用户名”特例）后的平滑迁移，
 // 可重复执行：仅更新与重算结果不一致的行，返回更新的行数。
 func (s *AccountService) RecomputeCredentialFingerprints() (int, error) {
-	if _, err := secure.DecodeKey(s.cfg.SecretKey()); err != nil {
-		return 0, nil // 未配置密钥（尚未安装）时跳过
-	}
-	type accountRow struct {
-		ID         int64  `db:"id"`
-		PluginCode string `db:"plugin_code"`
-	}
-	var accounts []accountRow
-	if err := s.store.Read.Select(&accounts, `SELECT id, plugin_code FROM TF_plugin_accounts`); err != nil {
+	tx, err := s.store.Write.Beginx()
+	if err != nil {
 		return 0, err
 	}
-	updated := 0
-	for _, a := range accounts {
-		var cred model.Credential
-		if err := s.store.Read.Get(&cred, `SELECT * FROM TF_plugin_credentials WHERE account_id = ? ORDER BY id DESC LIMIT 1`, a.ID); err != nil {
-			continue
-		}
-		acc := &model.PluginAccount{ID: a.ID, PluginCode: a.PluginCode}
-		credentials, err := s.decryptCredential(acc, &cred)
-		if err != nil {
-			continue // 无法解密的历史凭据跳过，不影响启动
-		}
-		fingerprint, err := s.credentialFingerprint(a.PluginCode, credentials)
-		if err != nil {
-			continue
-		}
-		if fingerprint == cred.Fingerprint {
-			continue
-		}
-		if _, err := s.store.Write.Exec(`UPDATE TF_plugin_credentials SET fingerprint = ? WHERE id = ?`, fingerprint, cred.ID); err != nil {
-			return updated, err
-		}
-		updated++
+	defer func() { _ = tx.Rollback() }()
+	var indexSQL string
+	indexErr := tx.Get(&indexSQL, `SELECT COALESCE(sql, '') FROM sqlite_master
+		WHERE type='index' AND name='idx_credential_fingerprint'`)
+	if indexErr != nil && indexErr != sql.ErrNoRows {
+		return 0, indexErr
 	}
-	return updated, nil
+	indexUnique := strings.Contains(strings.ToUpper(indexSQL), "UNIQUE")
+	type credentialRow struct {
+		model.Credential
+		PluginCode string `db:"plugin_code"`
+	}
+	var rows []credentialRow
+	if err := tx.Select(&rows, `SELECT c.*, a.plugin_code FROM TF_plugin_credentials c
+		JOIN TF_plugin_accounts a ON a.id = c.account_id ORDER BY c.id`); err != nil {
+		return 0, err
+	}
+	type pendingUpdate struct {
+		ID          int64
+		Fingerprint string
+	}
+	updates := make([]pendingUpdate, 0)
+	for i := range rows {
+		row := &rows[i]
+		acc := &model.PluginAccount{ID: row.AccountID, PluginCode: row.PluginCode}
+		credentials, err := s.decryptCredential(acc, &row.Credential)
+		if err != nil {
+			return 0, fmt.Errorf("重算凭据 %d 指纹失败: %w", row.ID, err)
+		}
+		fingerprint, err := s.credentialFingerprint(row.PluginCode, credentials)
+		if err != nil {
+			return 0, fmt.Errorf("重算凭据 %d 指纹失败: %w", row.ID, err)
+		}
+		if fingerprint != row.Fingerprint {
+			updates = append(updates, pendingUpdate{ID: row.ID, Fingerprint: fingerprint})
+		}
+	}
+	if len(updates) == 0 && indexUnique {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	// 只在确实需要修正指纹或索引不是唯一索引时重建，避免每次启动都写入。
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_credential_fingerprint`); err != nil {
+		return 0, err
+	}
+	for _, u := range updates {
+		if _, err := tx.Exec(`UPDATE TF_plugin_credentials SET fingerprint = ? WHERE id = ?`, u.Fingerprint, u.ID); err != nil {
+			return 0, err
+		}
+	}
+	var duplicate struct {
+		Fingerprint string `db:"fingerprint"`
+		Count       int    `db:"count"`
+	}
+	err = tx.Get(&duplicate, `SELECT fingerprint, COUNT(1) AS count FROM TF_plugin_credentials
+		GROUP BY fingerprint HAVING COUNT(1) > 1 LIMIT 1`)
+	if err == nil {
+		// 返回错误使事务回滚，旧索引和旧指纹保持不变，避免不可逆地破坏数据。
+		return 0, fmt.Errorf("凭据重算后仍存在重复指纹: %s（%d 条）", duplicate.Fingerprint, duplicate.Count)
+	}
+	if err != sql.ErrNoRows {
+		return 0, err
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_credential_fingerprint ON TF_plugin_credentials(fingerprint)`); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(updates), nil
 }
 
 // replaceCredentials 对齐 PHP PluginAccountService::replaceCredentials：更新已有账号的凭据，
@@ -467,32 +544,29 @@ func (s *AccountService) replaceCredentials(userID, accountID int64, pluginCode 
 	if err != nil {
 		return nil, respond.NewError("CREDENTIAL_KEY_MISSING", "凭据指纹密钥尚未配置", 500)
 	}
-	var duplicate int
-	if err := s.store.Read.Get(&duplicate, `SELECT COUNT(1) FROM TF_plugin_credentials c
-		JOIN TF_plugin_accounts a ON a.id = c.account_id
-		WHERE a.plugin_code = ? AND c.fingerprint = ? AND a.id <> ? AND a.deleted_at IS NULL`,
-		pluginCode, fingerprint, accountID); err != nil {
+	tx, err := s.store.Write.Beginx()
+	if err != nil {
+		return nil, respond.Internal("更新平台账号失败")
+	}
+	defer func() { _ = tx.Rollback() }()
+	duplicate, err := credentialFingerprintTaken(tx, fingerprint, accountID)
+	if err != nil {
 		return nil, respond.Internal("检查凭据失败")
 	}
-	if duplicate > 0 {
+	if duplicate {
 		return nil, respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
 	}
 	var current struct {
 		SettingsJSON *string `db:"settings_json"`
 		NextRunAt    *string `db:"next_run_at"`
 	}
-	if err := s.store.Read.Get(&current, `SELECT settings_json, next_run_at FROM TF_plugin_accounts WHERE id = ?`, accountID); err != nil {
+	if err := tx.Get(&current, `SELECT settings_json, next_run_at FROM TF_plugin_accounts WHERE id = ?`, accountID); err != nil {
 		return nil, respond.NewError("PLUGIN_ACCOUNT_NOT_FOUND", "平台账号不存在", 404)
 	}
 	seed := pluginCode + ":" + strconv.FormatInt(userID, 10) + ":" + strconv.FormatInt(accountID, 10)
 	settings := normalizeLegacySettings(unmarshalMap(current.SettingsJSON), current.NextRunAt)
 	next := nullableString(nextSchedule(settings, seed))
 	now := database.Now()
-	tx, err := s.store.Write.Beginx()
-	if err != nil {
-		return nil, respond.Internal("更新平台账号失败")
-	}
-	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM TF_plugin_credentials WHERE account_id=? AND credential_type<>?`, accountID, credType); err != nil {
 		return nil, respond.Internal("更新平台账号失败")
 	}
@@ -550,6 +624,9 @@ func (s *AccountService) writeCredential(tx *sqlx.Tx, pluginCode string, account
 	if err != nil {
 		return respond.Internal("保存平台凭据失败")
 	}
+	if _, err := tx.Exec(`DELETE FROM TF_plugin_credentials WHERE account_id=? AND credential_type<>?`, accountID, credType); err != nil {
+		return respond.Internal("清理旧平台凭据失败")
+	}
 	return nil
 }
 
@@ -563,13 +640,25 @@ func (s *AccountService) DecryptedCredential(acc *model.PluginAccount) (map[stri
 }
 
 func (s *AccountService) decryptCredential(acc *model.PluginAccount, cred *model.Credential) (map[string]any, error) {
-	key, err := secure.DecodeKey(s.cfg.SecretKey())
-	if err != nil {
+	aad := acc.PluginCode + ":" + strconv.FormatInt(acc.ID, 10) + ":" + cred.CredentialType
+	var plain []byte
+	var openErr error
+	keyFound := false
+	for _, rawKey := range s.cfg.SecretKeyCandidates(cred.KeyVersion) {
+		key, err := secure.DecodeKey(rawKey)
+		if err != nil {
+			continue
+		}
+		keyFound = true
+		plain, openErr = secure.Open(key, cred.PayloadCipher, cred.Nonce, []byte(aad))
+		if openErr == nil {
+			break
+		}
+	}
+	if !keyFound {
 		return nil, respond.NewError("APP_KEY_MISSING", "应用密钥未配置", 500)
 	}
-	aad := acc.PluginCode + ":" + strconv.FormatInt(acc.ID, 10) + ":" + cred.CredentialType
-	plain, err := secure.Open(key, cred.PayloadCipher, cred.Nonce, []byte(aad))
-	if err != nil {
+	if openErr != nil {
 		return nil, respond.NewError("CREDENTIAL_DECRYPT_FAILED", "平台凭据无法解密", 500)
 	}
 	out := map[string]any{}
@@ -623,6 +712,17 @@ func (s *AccountService) MergeRuntimeCredentials(accountID int64, patch map[stri
 		return err
 	}
 	merged := mergeMaps(current, filtered)
+	fingerprint, err := s.credentialFingerprint(acc.PluginCode, merged)
+	if err != nil {
+		return respond.Internal("生成凭据指纹失败")
+	}
+	duplicate, err := credentialFingerprintTaken(tx, fingerprint, accountID)
+	if err != nil {
+		return respond.Internal("检查凭据失败")
+	}
+	if duplicate {
+		return respond.NewError("PLUGIN_CREDENTIAL_DUPLICATE", "该平台凭据已经绑定", 409)
+	}
 	if err := s.writeCredential(tx, acc.PluginCode, accountID, merged); err != nil {
 		return err
 	}
@@ -767,5 +867,5 @@ func toAPIError(err error) error {
 	if _, ok := err.(*respond.APIError); ok {
 		return err
 	}
-	return respond.NewError("PLUGIN_EXECUTION_FAILED", err.Error(), 502)
+	return respond.NewError("PLUGIN_EXECUTION_FAILED", "插件执行失败，请稍后重试", 502)
 }

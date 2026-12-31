@@ -56,14 +56,14 @@ func (p *Cloud189) CredentialRules() []sign.CredentialRule {
 
 func (p *Cloud189) SupportedActions() []string { return []string{"daily_sign"} }
 
-func (p *Cloud189) ValidateAccount(creds map[string]any) (*sign.Profile, error) {
-	profile, _, err := p.ValidateAccountWithRefresh(creds)
+func (p *Cloud189) ValidateAccount(ctx context.Context, creds map[string]any) (*sign.Profile, error) {
+	profile, _, err := p.ValidateAccountWithRefresh(ctx, creds)
 	return profile, err
 }
 
-func (p *Cloud189) ValidateAccountWithRefresh(creds map[string]any) (*sign.Profile, map[string]any, error) {
+func (p *Cloud189) ValidateAccountWithRefresh(ctx context.Context, creds map[string]any) (*sign.Profile, map[string]any, error) {
 	c := newCloud189Client(p.http, creds)
-	session, err := c.authenticate(context.Background())
+	session, err := c.authenticate(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -336,7 +336,7 @@ func (c *cloud189Client) passwordLoginForPC(ctx context.Context, username, passw
 		if strings.Contains(message, "验证码") || strings.Contains(message, "设备锁") || strings.Contains(message, "安全验证") {
 			return "", sign.Fail("CLOUD189_INTERACTION_REQUIRED", "天翼云盘要求人工验证，请先在网页端完成验证或关闭设备锁", 409)
 		}
-		return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "天翼云盘账号或密码不正确："+message, 422)
+		return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "天翼云盘账号或密码不正确", 422)
 	}
 	return sign.ValueString(resp.JSON["toUrl"]), nil
 }
@@ -458,7 +458,7 @@ func (c *cloud189Client) passwordLoginForMobile(ctx context.Context, username, p
 		if strings.Contains(message, "验证码") || strings.Contains(message, "设备锁") || strings.Contains(message, "安全验证") {
 			return "", sign.Fail("CLOUD189_INTERACTION_REQUIRED", "天翼云盘要求人工验证，请先在网页端完成验证或关闭设备锁", 409)
 		}
-		return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "天翼云盘账号或密码不正确："+message, 422)
+		return "", sign.Fail("PLUGIN_CREDENTIAL_INVALID", "天翼云盘账号或密码不正确", 422)
 	}
 	return sign.ValueString(resp.JSON["toUrl"]), nil
 }

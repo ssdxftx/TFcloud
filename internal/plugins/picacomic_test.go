@@ -15,7 +15,7 @@ type picaTestTransport func(*http.Request) (*http.Response, error)
 func (f picaTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func newPicaTestHTTP(fn picaTestTransport) *sign.HTTP {
-	h := sign.NewHTTP()
+	h := sign.NewHTTPWithPrivateEndpoints()
 	h.Client.Transport = fn
 	return h
 }

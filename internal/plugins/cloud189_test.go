@@ -25,7 +25,7 @@ func (t cloud189RouteTransport) RoundTrip(r *http.Request) (*http.Response, erro
 }
 
 func newCloud189HTTP(routes map[string]string) *sign.HTTP {
-	client := sign.NewHTTP()
+	client := sign.NewHTTPWithPrivateEndpoints()
 	client.Client.Transport = cloud189RouteTransport(routes)
 	return client
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -105,6 +106,11 @@ func (s *SettingsService) GroupWithSecrets(group string) (map[string]any, error)
 		plain, err := s.decodeSecret(*raw, "setting:"+group+"."+f.Name)
 		if err != nil {
 			continue
+		}
+		if secretVersion(*raw) != s.cfg.CredentialKeyVersion {
+			if encoded, err := s.encodeSecret(plain, "setting:"+group+"."+f.Name); err == nil {
+				_, _ = s.store.Write.Exec(`UPDATE TF_settings SET setting_value=? WHERE setting_key=?`, encoded, group+"."+f.Name)
+			}
 		}
 		out[f.Name] = plain
 	}
@@ -253,14 +259,11 @@ func (s *SettingsService) encodeSecret(value, aad string) (string, error) {
 
 func (s *SettingsService) decodeSecret(encoded, aad string) (string, error) {
 	var payload struct {
-		Cipher string `json:"cipher"`
-		Nonce  string `json:"nonce"`
+		Cipher     string `json:"cipher"`
+		Nonce      string `json:"nonce"`
+		KeyVersion int    `json:"key_version"`
 	}
 	if err := json.Unmarshal([]byte(encoded), &payload); err != nil {
-		return "", err
-	}
-	key, err := secure.DecodeKey(s.cfg.SecretKey())
-	if err != nil {
 		return "", err
 	}
 	cipher, err := base64.StdEncoding.DecodeString(payload.Cipher)
@@ -271,9 +274,20 @@ func (s *SettingsService) decodeSecret(encoded, aad string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	plain, err := secure.Open(key, cipher, nonce, []byte(aad))
-	if err != nil {
-		return "", err
+	var plain []byte
+	var openErr error
+	for _, rawKey := range s.cfg.SecretKeyCandidates(payload.KeyVersion) {
+		key, err := secure.DecodeKey(rawKey)
+		if err != nil {
+			continue
+		}
+		plain, openErr = secure.Open(key, cipher, nonce, []byte(aad))
+		if openErr == nil {
+			break
+		}
+	}
+	if openErr != nil {
+		return "", openErr
 	}
 	var out struct {
 		Value string `json:"value"`
@@ -282,6 +296,14 @@ func (s *SettingsService) decodeSecret(encoded, aad string) (string, error) {
 		return "", err
 	}
 	return out.Value, nil
+}
+
+func secretVersion(encoded string) int {
+	var payload struct {
+		KeyVersion int `json:"key_version"`
+	}
+	_ = json.Unmarshal([]byte(encoded), &payload)
+	return payload.KeyVersion
 }
 
 func validateSetting(name string, value any, f Field) (any, error) {
@@ -303,6 +325,12 @@ func validateSetting(name string, value any, f Field) (any, error) {
 		var n int
 		switch v := value.(type) {
 		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+				return nil, respond.NewError("VALIDATION_FAILED", name+" 必须是整数", 422)
+			}
+			if v < float64(f.Min) || (f.Max > 0 && v > float64(f.Max)) || v > float64(math.MaxInt) || v < float64(math.MinInt) {
+				return nil, respond.NewError("VALIDATION_FAILED", name+" 数值超出范围", 422)
+			}
 			n = int(v)
 		case int:
 			n = v

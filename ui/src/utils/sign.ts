@@ -31,6 +31,18 @@ export const actionNames: Record<string, string> = {
   daily_sign_summary: '签到汇总',
 };
 
+/** 仅允许 http/https 外链，拒绝 javascript:、data: 等危险协议。 */
+export function safeExternalUrl (value: unknown, fallback = ''): string {
+  if (typeof value !== 'string') return fallback;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.toString();
+  } catch {
+    // ignore invalid URL
+  }
+  return fallback;
+}
+
 let serverTimezoneOffset = '';
 
 export function setServerTimezoneOffset (offset?: string) {

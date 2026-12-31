@@ -26,9 +26,7 @@ import {
 import { apiRequest } from "@/api/client";
 import PlatformLogo from "@/components/platform_logo";
 import type { SystemVersionInfo } from "@/types/sign";
-import { errorMessage } from "@/utils/sign";
-
-const authorAvatar = "https://q1.qlogo.cn/g?b=qq&nk=1790716272&s=640";
+import { errorMessage, safeExternalUrl } from "@/utils/sign";
 
 const statusCopy: Record<SystemVersionInfo["version"]["status"], string> = {
   up_to_date: "当前已是最新版本",
@@ -73,6 +71,9 @@ export default function AdminVersionPage() {
   const status = info?.version.status || "unavailable";
   const statusColor = status === "update_available" ? "warning" : status === "unavailable" ? "default" : "success";
   const statusIcon = status === "update_available" || status === "unavailable" ? <LuCircleAlert /> : <LuCircleCheck />;
+  const websiteUrl = safeExternalUrl(info?.copyright?.website_url);
+  const blogUrl = safeExternalUrl(info?.author?.blog_url);
+  const repositoryUrl = safeExternalUrl(info?.repository_url);
 
   return (
     <div className="flex flex-col gap-5">
@@ -127,7 +128,7 @@ export default function AdminVersionPage() {
               <div className="flex flex-wrap gap-2">
                 <Button variant="flat" startContent={<LuRefreshCw />} isLoading={loading} onPress={() => void load(true)}>重新检查</Button>
                 {info?.version.update_available && (
-                  <Button as="a" color="warning" href={info.version.update_page_url} target="_blank" rel="noreferrer" startContent={<LuExternalLink />}>查看更新</Button>
+                  <Button as="a" color="warning" href={safeExternalUrl(info.version.update_page_url)} target="_blank" rel="noreferrer" startContent={<LuExternalLink />}>查看更新</Button>
                 )}
               </div>
             </div>
@@ -136,26 +137,28 @@ export default function AdminVersionPage() {
 
         <Card className="tf-glass-card overflow-hidden rounded-[26px] border border-default-200/60">
           <CardHeader className="gap-4 px-6 pt-6">
-            <Avatar className="h-16 w-16 shrink-0 ring-4 ring-primary/10" src={authorAvatar} name="龙辉" />
-            <div><div className="flex items-center gap-2"><h3 className="font-semibold">{info?.author.name || "龙辉"}</h3><Chip size="sm" color="secondary" variant="flat" startContent={<LuHeartHandshake />}>项目作者</Chip></div><p className="mt-1 text-xs text-default-500">作者信息与项目交流</p></div>
+            <Avatar className="h-16 w-16 shrink-0 ring-4 ring-primary/10" name={info?.author?.name || "TFcloud"} />
+            <div><div className="flex items-center gap-2"><h3 className="font-semibold">{info?.author?.name || "TFcloud"}</h3><Chip size="sm" color="secondary" variant="flat" startContent={<LuHeartHandshake />}>项目作者</Chip></div><p className="mt-1 text-xs text-default-500">作者信息与项目交流</p></div>
           </CardHeader>
           <CardBody className="gap-3 px-6 pb-6">
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
-              <div className="rounded-2xl bg-default-100/70 px-4 py-3"><p className="flex items-center gap-1 text-xs text-default-400"><LuUserRound />QQ</p><p className="mt-1 font-mono font-medium">{info?.author.qq || "1790716272"}</p></div>
-              <div className="rounded-2xl bg-default-100/70 px-4 py-3"><p className="flex items-center gap-1 text-xs text-default-400"><LuUsersRound />交流群</p><p className="mt-1 font-mono font-medium">{info?.author.qq_group || "701550577"}</p></div>
+              {info?.author?.qq && <div className="rounded-2xl bg-default-100/70 px-4 py-3"><p className="flex items-center gap-1 text-xs text-default-400"><LuUserRound />QQ</p><p className="mt-1 font-mono font-medium">{info.author.qq}</p></div>}
+              {info?.author?.qq_group && <div className="rounded-2xl bg-default-100/70 px-4 py-3"><p className="flex items-center gap-1 text-xs text-default-400"><LuUsersRound />交流群</p><p className="mt-1 font-mono font-medium">{info.author.qq_group}</p></div>}
             </div>
-            <div className="flex flex-wrap gap-2 pt-1">
-              <Button as="a" color="primary" variant="flat" href={info?.copyright?.website_url || "https://www.yunsign.net"} target="_blank" rel="noreferrer" startContent={<LuGlobe />}>官方网站</Button>
-              <Button as="a" variant="flat" href={info?.author.blog_url || "https://blog.eirds.cn/"} target="_blank" rel="noreferrer" startContent={<LuBookOpen />}>访问博客</Button>
-              <Button as="a" variant="flat" href={info?.repository_url || "https://github.com/longfie/TFcloud"} target="_blank" rel="noreferrer" startContent={<LuGithub />}>GitHub 仓库</Button>
-            </div>
+            {(websiteUrl || blogUrl || repositoryUrl) && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {websiteUrl && <Button as="a" color="primary" variant="flat" href={websiteUrl} target="_blank" rel="noreferrer" startContent={<LuGlobe />}>官方网站</Button>}
+                {blogUrl && <Button as="a" variant="flat" href={blogUrl} target="_blank" rel="noreferrer" startContent={<LuBookOpen />}>访问博客</Button>}
+                {repositoryUrl && <Button as="a" variant="flat" href={repositoryUrl} target="_blank" rel="noreferrer" startContent={<LuGithub />}>GitHub 仓库</Button>}
+              </div>
+            )}
           </CardBody>
         </Card>
 
         <Card className="tf-glass-card rounded-[26px] border border-default-200/60 xl:col-span-2">
           <CardHeader className="flex-col items-start gap-1 px-6 pt-6"><h3 className="flex items-center gap-2 font-semibold"><LuCode className="text-primary" />程序说明</h3><p className="text-xs text-default-500">关于天方云签</p></CardHeader>
           <CardBody className="gap-4 px-6 pb-6">
-            <p className="text-sm leading-7 text-default-600 dark:text-default-300">{info?.program.description || "基于 Webman 与 React 构建的模块化自动签到管理平台。"}</p>
+            <p className="text-sm leading-7 text-default-600 dark:text-default-300">{info?.program.description || "基于 Go 与 React 构建的模块化自动签到管理平台。"}</p>
             <div className="grid gap-3 sm:grid-cols-2">
               {(info?.program.features || []).map((feature) => (
                 <div key={feature} className="flex items-center gap-3 rounded-2xl border border-default-200/50 bg-default-100/55 px-4 py-3 text-sm transition-colors hover:border-primary/20 hover:bg-primary/5"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-success/10 text-success"><LuCircleCheck /></span>{feature}</div>
@@ -165,8 +168,8 @@ export default function AdminVersionPage() {
         </Card>
       </div>
       <div className="text-center text-xs leading-6 text-default-400">
-        <p>© {info?.copyright?.start_year || 2016}–{new Date().getFullYear()} {info?.copyright?.notice || "天方云签 · 龙辉 版权所有"}</p>
-        <a className="transition-colors hover:text-primary" href={info?.copyright?.website_url || "https://www.yunsign.net"} target="_blank" rel="noreferrer">官方网站：{info?.copyright?.website || "www.yunsign.net"}</a>
+        <p>© {info?.copyright?.start_year || 2016}–{new Date().getFullYear()} {info?.copyright?.notice || "TFcloud 版权所有"}</p>
+        {websiteUrl && <a className="transition-colors hover:text-primary" href={websiteUrl} target="_blank" rel="noreferrer">官方网站：{info?.copyright?.website || websiteUrl}</a>}
       </div>
     </div>
   );

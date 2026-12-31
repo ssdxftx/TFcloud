@@ -30,7 +30,7 @@ func newStaticHTTP(body string) *sign.HTTP {
 }
 
 func newStaticHTTPWithStatus(body string, status int) *sign.HTTP {
-	client := sign.NewHTTP()
+	client := sign.NewHTTPWithPrivateEndpoints()
 	client.Client.Transport = staticTransport{body: body, status: status}
 	return client
 }
@@ -97,7 +97,7 @@ func (t *tiebaRouteTransport) RoundTrip(r *http.Request) (*http.Response, error)
 
 func TestTiebaEmptyRetryTargetsDoNotFullSign(t *testing.T) {
 	transport := &tiebaRouteTransport{}
-	httpClient := sign.NewHTTP()
+	httpClient := sign.NewHTTPWithPrivateEndpoints()
 	httpClient.Client.Transport = transport
 	plugin := &Tieba{http: httpClient}
 	_, err := plugin.Execute(context.Background(), &sign.Context{
