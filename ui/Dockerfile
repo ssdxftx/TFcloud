@@ -1,7 +1,9 @@
 FROM node:22.12.0-alpine3.20@sha256:027911463b296bdaf6df82b5ccf2c6b290fee725d5fba6513a037ed019400625 AS build
+# 国内构建可传 --build-arg NPM_REGISTRY=https://registry.npmmirror.com
+ARG NPM_REGISTRY=https://registry.npmjs.org
 
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@10.34.5 --activate
+RUN npm config set registry "$NPM_REGISTRY" && npm install -g pnpm@10.34.5
 
 COPY package.json pnpm-lock.yaml .npmrc ./
 RUN pnpm install --frozen-lockfile

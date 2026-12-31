@@ -4,7 +4,7 @@ FROM --platform=$BUILDPLATFORM node:22.12.0-alpine3.20@sha256:027911463b296bdaf6
 # 国内构建可传 --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /src
-RUN corepack enable && npm config set registry "$NPM_REGISTRY"
+RUN npm config set registry "$NPM_REGISTRY" && npm install -g pnpm@10.34.5
 COPY ui/package.json ui/pnpm-lock.yaml ./ui/
 WORKDIR /src/ui
 RUN pnpm install --frozen-lockfile
